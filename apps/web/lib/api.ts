@@ -80,6 +80,7 @@ import type {
   ConversationUpdateInput,
   MessagePage,
 } from "./conversations-types";
+import type { AssignmentInsights } from "./intelligence-types";
 
 const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1").replace(
   /\/$/,
@@ -669,4 +670,13 @@ export const api = {
       method: "PATCH",
       ...json({ content }),
     }),
+
+  // -- Intelligence estimates ------------------------------------------------
+  //
+  // Read-only. The panel shows these or an explicit reason there are none; it
+  // never renders a placeholder estimate.
+  intelligenceInsights: (assignmentId: string) =>
+    request<AssignmentInsights>(
+      `/intelligence/insights${queryString({ assignment_id: assignmentId })}`,
+    ),
 };

@@ -1283,3 +1283,55 @@ class MessageKind(StrEnum):
     VERIFICATION = "VERIFICATION"
     RUN_SUMMARY = "RUN_SUMMARY"
     SYSTEM_NOTICE = "SYSTEM_NOTICE"
+
+
+class MLTask(StrEnum):
+    """A prediction task the intelligence layer can serve.
+
+    One task is one model family with its own label, metrics and promotion
+    gates. The enum is the vocabulary; unknown values never become predictions.
+    """
+
+    TASK_DURATION = "TASK_DURATION"
+    TASK_FAILURE = "TASK_FAILURE"
+
+
+class MLModelStatus(StrEnum):
+    """Lifecycle of a registered model.
+
+    Only ``PRODUCTION`` may serve predictions. ``VALIDATED`` means the offline
+    gates passed but nobody promoted it; ``STAGING`` is for shadow comparison.
+    ``DEPRECATED`` is the previous production model, kept for rollback.
+    """
+
+    EXPERIMENTAL = "EXPERIMENTAL"
+    VALIDATED = "VALIDATED"
+    STAGING = "STAGING"
+    PRODUCTION = "PRODUCTION"
+    DEPRECATED = "DEPRECATED"
+    ARCHIVED = "ARCHIVED"
+
+
+class PredictionSource(StrEnum):
+    """Where one recorded prediction came from.
+
+    ``MODEL`` is a promoted model artifact. ``BASELINE`` is the deterministic
+    statistical fallback computed from persisted outcomes; it is recorded too,
+    because that is how a future model gets training data from day one.
+    """
+
+    MODEL = "MODEL"
+    BASELINE = "BASELINE"
+
+
+class OutcomeStatus(StrEnum):
+    """Whether a recorded prediction has an observed outcome.
+
+    ``VOID`` is used when the prediction can never be scored (the subject was
+    deleted, or the run was cancelled before the task was attempted). Voids are
+    excluded from training and evaluation rather than silently treated as
+    failures.
+    """
+
+    RESOLVED = "RESOLVED"
+    VOID = "VOID"

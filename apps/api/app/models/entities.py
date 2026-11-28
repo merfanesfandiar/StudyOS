@@ -65,12 +65,15 @@ from app.models.enums import (
     ExecutionType,
     GuidanceLevel,
     MessageKind,
+    MLModelStatus,
     ModelTier,
     NotificationType,
+    OutcomeStatus,
     PlanningRunStatus,
     PlanningStyle,
     PlanStatus,
     PlanTrigger,
+    PredictionSource,
     QuestionStatus,
     RequirementPriority,
     RequirementStatus,
@@ -2639,3 +2642,187 @@ class ConversationMessage(Base):
     )
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
+
+
+# ---------------------------------------------------------------------------
+# ML intelligence layer
+# ---------------------------------------------------------------------------
+
+
+class MLDataset(TimestampMixin, Base):
+    """One immutable training snapshot.
+
+    Rows are never edited: a retrain produces a new version, and a model row
+    points at the snapshot it was fitted on. ``split`` records exactly how the
+    temporal/group split was made, so a reported metric can be re-derived from
+    the same rows instead of trusted.
+    """
+
+    __tablename__ = "ml_datasets"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id", "task", "version", name="uq_ml_datasets_workspace_task_version"
+        ),
+        CheckConstraint(
+            "task IN ('TASK_DURATION', 'TASK_FAILURE')",
+            name="task_valid",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=time_ordered_uuid
+    )
+    #: Training snapshots belong to the tenant whose outcomes produced them.
+    #: Scoping the dataset and the model it fits keeps one workspace's learning
+    #: from serving another's students.
+    workspace_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    task: Mapped[str] = mapped_column(String(40), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    feature_version: Mapped[str] = mapped_column(String(60), nullable=False)
+    rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    groups: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: What the label means and how it was derived, as data rather than prose.
+    label_spec: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    #: Cut positions and row counts of the temporal/group split.
+    split: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    #: Where the rows came from, e.g. ``OUTCOME_LOG`` or a fixture reference.
+    source: Mapped[str] = mapped_column(String(120), nullable=False, default="OUTCOME_LOG")
+
+
+class MLModel(TimestampMixin, Base):
+    """One versioned model artifact and its evaluation record.
+
+    ``gate_passed`` is the offline gate's answer, not a human opinion. A model
+    can only leave ``EXPERIMENTAL`` when it is true, and only ``PRODUCTION``
+    rows are ever loaded for serving.
+    """
+
+    __tablename__ = "ml_models"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id", "task", "version", name="uq_ml_models_workspace_task_version"
+        ),
+        Index("ix_ml_models_workspace_task_status", "workspace_id", "task", "status"),
+        CheckConstraint("task IN ('TASK_DURATION', 'TASK_FAILURE')", name="task_valid"),
+        CheckConstraint(
+            "status IN ('EXPERIMENTAL', 'VALIDATED', 'STAGING', 'PRODUCTION', "
+            "'DEPRECATED', 'ARCHIVED')",
+            name="status_valid",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=time_ordered_uuid
+    )
+    workspace_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    task: Mapped[str] = mapped_column(String(40), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=MLModelStatus.EXPERIMENTAL.value
+    )
+    artifact_kind: Mapped[str] = mapped_column(String(30), nullable=False, default="linear-v1")
+    #: Server-relative path. Absolute paths would leak deployment layout and
+    #: make the registry non-portable across environments.
+    artifact_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    feature_version: Mapped[str] = mapped_column(String(60), nullable=False)
+    #: Holdout metrics plus the baseline comparison they were judged against.
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    baselines: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    dataset_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("ml_datasets.id", ondelete="SET NULL"), nullable=True
+    )
+    gate_passed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    trained_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    dataset: Mapped[MLDataset | None] = relationship()
+
+
+class MLPrediction(Base):
+    """A prediction recorded before its outcome was known.
+
+    The feature values are stored *as computed at inference time*, not
+    re-derived later. Training reads these snapshots, which is what keeps the
+    training and serving feature definitions from drifting apart. ``run_id`` is
+    deliberately not a foreign key: training history must survive the deletion
+    of a run (workspace deletion is the retention boundary).
+    """
+
+    __tablename__ = "ml_predictions"
+    __table_args__ = (
+        Index("ix_ml_predictions_task_created", "task", "created_at"),
+        Index("ix_ml_predictions_workspace_created", "workspace_id", "created_at"),
+        Index("ix_ml_predictions_run_id", "run_id"),
+        Index("ix_ml_predictions_subject", "subject_kind", "subject_id"),
+        CheckConstraint("task IN ('TASK_DURATION', 'TASK_FAILURE')", name="task_valid"),
+        CheckConstraint("subject_kind IN ('PLAN_TASK')", name="subject_kind_valid"),
+        CheckConstraint("source IN ('MODEL', 'BASELINE')", name="source_valid"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=time_ordered_uuid
+    )
+    workspace_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    task: Mapped[str] = mapped_column(String(40), nullable=False)
+    subject_kind: Mapped[str] = mapped_column(String(20), nullable=False, default="PLAN_TASK")
+    subject_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    run_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    model_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("ml_models.id", ondelete="SET NULL"), nullable=True
+    )
+    source: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=PredictionSource.BASELINE.value
+    )
+    #: Which model or baseline produced it. A baseline carries its own
+    #: version string so a baseline prediction is never mistaken for a model's.
+    model_version: Mapped[str] = mapped_column(String(60), nullable=False)
+    feature_version: Mapped[str] = mapped_column(String(60), nullable=False)
+    features: Mapped[dict[str, float]] = mapped_column(JSON, nullable=False, default=dict)
+    prediction: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    model: Mapped[MLModel | None] = relationship()
+
+
+class MLOutcome(Base):
+    """The measured result for one recorded prediction.
+
+    One row per prediction, written when the subject reaches a state that can
+    be scored. ``actual`` carries the observed values (duration, success) so a
+    label definition change is visible in the data rather than guessed.
+    """
+
+    __tablename__ = "ml_outcomes"
+    __table_args__ = (
+        UniqueConstraint("prediction_id", name="uq_ml_outcomes_prediction"),
+        Index("ix_ml_outcomes_status", "status"),
+        CheckConstraint("status IN ('RESOLVED', 'VOID')", name="status_valid"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=time_ordered_uuid
+    )
+    prediction_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("ml_predictions.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=OutcomeStatus.RESOLVED.value
+    )
+    actual: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    source: Mapped[str] = mapped_column(String(40), nullable=False, default="AGENT_EXECUTION")
+    observed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    prediction: Mapped[MLPrediction] = relationship()

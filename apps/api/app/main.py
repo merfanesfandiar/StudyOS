@@ -26,6 +26,7 @@ from app.modules.documents import router as documents_router
 from app.modules.execution.router import capabilities_router as execution_capabilities_router
 from app.modules.execution.router import router as execution_router
 from app.modules.health import router as health_router
+from app.modules.intelligence.router import router as intelligence_router
 from app.modules.notifications import router as notifications_router
 from app.modules.observability.router import router as observability_router
 from app.modules.planning.router import router as planning_router
@@ -108,6 +109,7 @@ app.include_router(specification_router)
 app.include_router(analysis_router)
 app.include_router(planning_router)
 app.include_router(verification_router)
+app.include_router(intelligence_router)
 app.include_router(agent_router)
 app.include_router(agent_tools_router)
 app.include_router(agent_run_tools_router)

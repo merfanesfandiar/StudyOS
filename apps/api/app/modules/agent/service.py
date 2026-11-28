@@ -739,6 +739,13 @@ async def _set_status(
 
         await conversation_service.record_run_outcome(db, run)
 
+        # ML intelligence: attach the observed duration/success to the estimates
+        # recorded when the run started. Guarded so a modelling problem can never
+        # turn a valid state transition into a failure.
+        from app.modules.intelligence.orchestrator import resolve_run_outcomes
+
+        await resolve_run_outcomes(db, run)
+
 
 class RunClaimLost(RuntimeError):
     """Another writer advanced this run between our read and our claim.
@@ -1557,6 +1564,15 @@ async def execute_run(
             category=AgentFailureCategory.SYSTEM_ERROR,
         )
     assignment = await _assignment_for_plan(plan, db)
+
+    # ML intelligence: record a feature snapshot and an estimate for each task
+    # before execution starts. Idempotent per run, and every failure path is
+    # swallowed inside ``record_run_predictions``: an estimate is an enhancement
+    # and must never be able to stop the student's run.
+    from app.modules.intelligence import default_orchestrator
+    from app.modules.intelligence.orchestrator import record_run_predictions
+
+    await record_run_predictions(db, run, plan, default_orchestrator())
 
     limits = _limits_for(run)
     steps = max_steps if max_steps is not None else limits.max_iterations

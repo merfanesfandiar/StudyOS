@@ -34,6 +34,8 @@ from app.models import (
     Assignment,
     AssignmentAnalysis,
     Course,
+    MLOutcome,
+    MLPrediction,
     PlanTask,
     PlanTaskDependency,
     User,
@@ -433,6 +435,67 @@ async def test_run_executes_the_graph_and_writes_an_artifact(
     )
     assert detail["progress"]["completed"] == 2
     assert detail["progress"]["total"] == 2
+
+
+async def test_a_run_records_ml_predictions_and_resolves_their_outcomes(
+    db_session: AsyncSession, assignment: Assignment, analysis: AssignmentAnalysis, owner: User
+) -> None:
+    """The ML hook must ride the real run lifecycle, not a test-only path.
+
+    Five prior completed tasks of the same type give the deterministic duration
+    baseline enough history to answer. Starting a new run then has to leave one
+    recorded estimate per task, and finishing it has to attach the measured
+    duration and success to each estimate. If either half were missing the
+    training loop would silently starve while every test of its parts passed.
+    """
+    plan = await _approved_plan(db_session, assignment, analysis)
+    first_task = await db_session.scalar(
+        select(PlanTask).where(PlanTask.plan_id == plan.id).order_by(PlanTask.position.asc())
+    )
+    assert first_task is not None
+    for index in range(5):
+        history = AgentRun(
+            id=uuid4(),
+            assignment_id=assignment.id,
+            plan_id=plan.id,
+            status=AgentRunStatus.COMPLETED.value,
+        )
+        db_session.add(history)
+        await db_session.flush()
+        db_session.add(
+            service.AgentTaskExecution(
+                run_id=history.id,
+                task_id=first_task.id,
+                task_key=first_task.key,
+                attempt=1,
+                status="SUCCESS",
+                duration_ms=(10 + index * 10) * 60_000,
+            )
+        )
+    await db_session.flush()
+
+    run = await service.create_run(assignment.id, owner, db_session, mode=AgentRunMode.SUPERVISED)
+    provider = ScriptedProvider([*_work_then_finish("T1"), *_work_then_finish("T2")])
+    outcome = await service.execute_run(run, owner, db_session, provider=provider)
+    await db_session.commit()
+
+    assert outcome.run_status is AgentRunStatus.COMPLETED, outcome.detail
+    predictions = list(
+        await db_session.scalars(
+            select(MLPrediction).where(MLPrediction.run_id == run.id)
+        )
+    )
+    assert predictions, "a started run must record what it predicted"
+    assert all(prediction.source == "BASELINE" for prediction in predictions)
+    outcomes = list(
+        await db_session.scalars(
+            select(MLOutcome).where(
+                MLOutcome.prediction_id.in_([prediction.id for prediction in predictions])
+            )
+        )
+    )
+    assert len(outcomes) == len(predictions), "every prediction gets exactly one outcome"
+    assert all(outcome_row.status == "RESOLVED" for outcome_row in outcomes)
 
 
 async def test_dependencies_are_respected_not_merely_stored(

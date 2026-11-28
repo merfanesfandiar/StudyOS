@@ -60,6 +60,12 @@ services:
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       COOKIE_NAME: ${COOKIE_NAME:-studyos_session}
       UPLOAD_DIR: /app/data/uploads
+      # Versioned JSON model artifacts live on their own volume so a promoted
+      # model survives a container recreate. The registry stores paths relative
+      # to this root, scoped by workspace id.
+      ML_ARTIFACT_DIR: /app/data/ml
+      ML_ENABLED: ${ML_ENABLED:-true}
+      ML_INSIGHTS_ENABLED: ${ML_INSIGHTS_ENABLED:-true}
       MAX_UPLOAD_SIZE: ${MAX_UPLOAD_SIZE:-10485760}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       # Migrations are a deploy-time step owned by the `migrate` service; a
@@ -73,6 +79,7 @@ services:
       - "${API_PORT:-8000}:8000"
     volumes:
       - upload_data:/app/data/uploads
+      - ml_artifact_data:/app/data/ml
     depends_on:
       db:
         condition: service_healthy
@@ -143,3 +150,4 @@ services:
 volumes:
   postgres_data:
   upload_data:
+  ml_artifact_data:

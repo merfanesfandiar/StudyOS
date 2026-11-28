@@ -252,6 +252,19 @@ cannot check, and rubric scores that are always labelled as estimates.
 See [verification.md](verification.md) for the validator registry, evidence
 model, API, and how to add a validator.
 
+## ML intelligence
+
+The ML intelligence layer adds a narrow prediction layer over recorded task history: duration and
+failure estimates for plan tasks, served by deterministic baselines until a
+workspace-scoped model beats them on held-out data and passes a promotion gate.
+Every prediction carries its feature snapshot, source, uncertainty and eventual
+outcome; only `PRODUCTION` models serve, and a missing or invalid artifact falls
+back to the baseline. The failure model remains awaiting data because the
+available history contains no failures, and the layer says so rather than
+inventing a classifier.
+See [ml-intelligence.md](ml-intelligence.md) for the feature contract, training
+gate, tenancy rules, and known limits.
+
 ## Decisions
 
 Architecture decision records live next to this file:

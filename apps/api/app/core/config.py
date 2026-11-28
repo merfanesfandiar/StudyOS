@@ -285,6 +285,25 @@ class Settings(BaseSettings):
     #: anyone who needs the guarantee to be real rather than advisory.
     llm_unpriced_model_policy: Literal["record", "refuse"] = "record"
 
+    # ------------------------------------------------------------------
+    # Phase 11: the ML intelligence layer.
+    #
+    # Insights are operational estimates derived from task structure and
+    # recorded execution outcomes in the same workspace. They are optional by
+    # design: disabling them removes the panel and stops new predictions being
+    # recorded, and nothing else in the product depends on them.
+    # ------------------------------------------------------------------
+    ml_enabled: bool = True
+    #: Where versioned JSON artifacts live. Relative paths are resolved against
+    #: the process working directory; the registry stores the same value.
+    ml_artifact_dir: Path = Path("./data/ml")
+    #: The UI shows the insights panel only when this is true. Predictions are
+    #: never fabricated to fill the panel.
+    ml_insights_enabled: bool = True
+    #: Minimum resolved outcomes before a task is trainable at all. Below this
+    #: the training CLI reports "awaiting data" rather than fitting a model.
+    ml_min_training_rows: int = Field(default=40, ge=10, le=100_000)
+
     model_config = SettingsConfigDict(
         env_file=(".env", "../../.env"),
         env_file_encoding="utf-8",

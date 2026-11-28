@@ -237,3 +237,16 @@ describe("document download", () => {
     });
   });
 });
+
+describe("intelligence", () => {
+  it("requests recorded insights for one assignment", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse({ available: false, reason: "No estimates.", tasks: [], disclaimer: "" }),
+    );
+
+    await api.intelligenceInsights("a 1");
+
+    expect(lastUrl()).toBe(`${BASE_URL}/intelligence/insights?assignment_id=a+1`);
+    expect(lastInit().credentials).toBe("include");
+  });
+});

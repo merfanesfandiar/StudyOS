@@ -13,3 +13,6 @@ email-validator==2.2.0
 psycopg[binary]==3.2.3
 httpx==0.28.1
 pypdf==5.1.0
+# Offline training only. Inference reads the framework-independent JSON
+# artifact, so the serving path does not import scikit-learn.
+scikit-learn==1.6.1

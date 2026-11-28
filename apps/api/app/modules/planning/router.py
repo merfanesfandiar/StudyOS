@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai import LLMUnavailableError, build_llm_provider
 from app.ai.errors import LLMError
 from app.ai.provider import LLMProvider
-from app.ai.registry import ModelRegistry, ModelRouter
+from app.ai.registry import ModelRegistry, ModelRouter, ModelSelection
 from app.core.config import get_settings
 from app.core.dependencies import get_current_user
 from app.core.errors import AppError
@@ -41,6 +41,10 @@ from app.modules.analysis.service import (
     load_owned_analysis,
 )
 from app.modules.assignments.service import load_owned_assignment
+from app.modules.intelligence.routing import (
+    apply_measured_advice,
+    measured_routing_advice,
+)
 from app.modules.planning import service
 from app.modules.planning.complexity import score_complexity
 from app.modules.planning.graph import PlanGraphError
@@ -92,6 +96,38 @@ def _router() -> ModelRouter:
     configuration rather than hidden in a table here.
     """
     return ModelRouter(ModelRegistry(settings))
+
+
+async def _select_model(
+    db: AsyncSession,
+    assignment: Assignment,
+    contract: PlanningContractResponse,
+    ai_mode: AIMode,
+) -> ModelSelection:
+    """Select a tier, then let measured outcomes adjust it when they are decisive.
+
+    The deterministic complexity rule always runs first. Measured advice can only
+    change the answer on ``AUTO``, and only when both tiers have enough completed
+    runs in this workspace for the assignment's category. Any problem reading
+    that evidence leaves the deterministic decision untouched.
+    """
+    router = _router()
+    selection = router.select(score_complexity(contract), ai_mode)
+    if ai_mode is not AIMode.AUTO:
+        return selection
+    try:
+        advice = await measured_routing_advice(
+            db,
+            workspace_id=assignment.workspace_id,
+            assignment_types=tuple(item.type.value for item in contract.assignment_types),
+        )
+        return apply_measured_advice(selection, advice, router.registry)
+    except Exception as exc:  # noqa: BLE001 - advice must never break planning
+        logger.warning(
+            "ml_routing_advice_failed",
+            extra={"assignment_id": str(assignment.id), "reason": str(exc)},
+        )
+        return selection
 
 
 async def _record(
@@ -202,7 +238,9 @@ async def _generate(
     Only a configuration problem, or a provider failure with fallback disabled,
     surfaces as an error.
     """
-    selection = _router().select(score_complexity(contract), payload.ai_mode or AIMode.AUTO)
+    selection = await _select_model(
+        db, assignment, contract, payload.ai_mode or AIMode.AUTO
+    )
     preferences = await _preferences_for(assignment, db, payload)
     provider = _provider(selection.model)
     try:
@@ -657,11 +695,11 @@ async def get_model_selection(
     assignment = await load_owned_assignment(assignment_id, user.id, db)
     contract, _ = await _contract_for(assignment, db, user_id=user.id)
     preferences = await service.load_preferences(assignment.workspace_id, db)
-    # The same two calls the generate path makes, so the answer here is the
+    # The same selection path the generate route uses, so the answer here is the
     # answer generation will give. A separate scoring path would drift.
-    score = score_complexity(contract)
-    # Preferences store the mode as a string column; the router wants the enum.
-    selection = _router().select(score, AIMode(preferences.ai_mode))
+    selection = await _select_model(
+        db, assignment, contract, AIMode(preferences.ai_mode)
+    )
     return ModelSelectionResponse(
         model_tier=selection.tier,
         model=selection.model,
