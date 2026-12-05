@@ -227,6 +227,11 @@ async function bindAssignment(page: Page, title: string): Promise<void> {
   // The sidebar item carries the bound-assignment chip once the conversation
   // update has round-tripped.
   await expect(sidebarNav(page).getByText("Assignment", { exact: true })).toBeVisible();
+  // The context panel loads the assignment detail separately, and that block
+  // sits above the run and artifact sections. Letting it land after a later
+  // click moves the artifact summary out from under the pointer, so wait for
+  // the loaded detail before returning.
+  await expect(contextPanel(page).getByText(title, { exact: true }).first()).toBeVisible();
 }
 
 test.beforeEach(async () => {
