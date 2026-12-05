@@ -56,6 +56,7 @@ export function AgentWorkspace() {
   // parked mid-flight: its stream must stay open so the activity rail keeps up
   // when the answer resumes it.
   const settled = runCurrent ? isAgentRunSettled(runCurrent.status) : false;
+  const runId = runCurrent?.id ?? null;
   const { events, connected } = useAgentActivity(
     assignmentId,
     runCurrent?.id ?? null,
@@ -92,17 +93,27 @@ export function AgentWorkspace() {
     };
   }, [assignmentId, fetchRun]);
 
-  // While the run is live: poll run detail and the thread for new messages.
+  // While the run has not settled, keep polling its detail — including while
+  // it is parked on a decision. Polling only while RUNNING was a stale-state
+  // trap: answering a checkpoint starts a refresh, but a run detail read that
+  // was already in flight (or one that returned just before the answer
+  // committed) could land afterwards and stick, because the old status is not
+  // "active" and nothing would ever correct it. A WAITING_FOR_USER run still
+  // changes server-side, so it must keep being read until it really settles.
   useEffect(() => {
-    if (!assignmentId || !active) return;
+    if (!assignmentId || !runId || settled) return;
+    let cancelled = false;
     const timer = window.setInterval(() => {
       void fetchRun(assignmentId).then((detail) => {
-        setRun(detail);
+        if (!cancelled) setRun(detail);
       });
       void thread.pollForNew();
     }, LIVE_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [assignmentId, active, fetchRun, thread]);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [assignmentId, runId, settled, fetchRun, thread]);
 
   // Pending HITL requests, refreshed with the run.
   const pendingCheckpoint = useMemo(() => pendingAgentCheckpoint(runCurrent), [runCurrent]);

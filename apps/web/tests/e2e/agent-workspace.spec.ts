@@ -76,6 +76,19 @@ async function register(page: Page): Promise<void> {
   await expect(page).toHaveURL(/\/dashboard$/);
 }
 
+/** A deadline the readiness check still treats as upcoming.
+ *
+ * An absolute date rots: once it passes, "Deadline is in the past" turns a
+ * 100% specification into a warning and the dashboard legitimately reports
+ * less than 100%. Keep it relative so the fixture describes the same scenario
+ * whenever the suite runs. */
+function futureDeadline(days = 30): string {
+  const date = new Date();
+  date.setDate(date.getDate() + days);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T17:00`;
+}
+
 /** Register, create a course, and land on a draft assignment. Returns its URL. */
 async function seedDraft(page: Page, title = "Build a Java Strategy Game"): Promise<string> {
   await register(page);
@@ -91,7 +104,7 @@ async function seedDraft(page: Page, title = "Build a Java Strategy Game"): Prom
   await page.getByRole("link", { name: "New assignment" }).click();
   await page.getByLabel("Assignment title").fill(title);
   await page.getByLabel("Brief or description").fill(BRIEF);
-  await page.getByLabel("Deadline").fill("2026-12-01T17:00");
+  await page.getByLabel("Deadline").fill(futureDeadline());
   await page.getByRole("button", { name: "Create draft" }).click();
   await expect(page).toHaveURL(/\/assignments\/[0-9a-f-]{36}$/);
   await expect(page.getByRole("heading", { name: title })).toBeVisible();
@@ -462,8 +475,16 @@ test.describe("agent workspace", () => {
     // the artifact carries one — the mock runtime attaches UI envelopes, so
     // both paths are real. `<details>` starts collapsed, so the assertion is
     // that expanding it reveals the artifact, not that hidden content exists.
-    await first.locator("summary").click();
-    await expect(first).toHaveAttribute("open", "");
+    // Retry the click: a late layout update above the list can move the
+    // summary between the actionability check and the pointer event, and a
+    // missed click must not read as "the element does not expand".
+    const summary = first.locator("summary");
+    await expect(async () => {
+      if ((await first.getAttribute("open")) === null) {
+        await summary.click();
+      }
+      expect(await first.getAttribute("open")).not.toBeNull();
+    }).toPass({ timeout: 15_000 });
     const bodyText = first.locator("pre");
     if (await bodyText.count()) {
       await expect(bodyText.first()).toBeVisible();

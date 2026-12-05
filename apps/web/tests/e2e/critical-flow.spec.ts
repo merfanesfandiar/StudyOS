@@ -67,6 +67,19 @@ async function addCriterion(page: Page, title: string, weight: string): Promise<
   await expect(criteria.getByText(title, { exact: true })).toBeVisible();
 }
 
+/** A deadline the readiness check still treats as upcoming.
+ *
+ * An absolute date rots: once it passes, "Deadline is in the past" turns a
+ * 100% specification into a warning and the dashboard legitimately reports
+ * less than 100%. Keep it relative so the fixture describes the same scenario
+ * whenever the suite runs. */
+function futureDeadline(days = 30): string {
+  const date = new Date();
+  date.setDate(date.getDate() + days);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T17:00`;
+}
+
 /** Register, create a course, and land on a draft assignment. */
 async function seedDraft(page: Page): Promise<string> {
   const email = `e2e-${Date.now()}-${Math.floor(Math.random() * 10_000)}@example.com`;
@@ -90,7 +103,7 @@ async function seedDraft(page: Page): Promise<string> {
   await page.getByRole("link", { name: "New assignment" }).click();
   await page.getByLabel("Assignment title").fill("Build a Java Strategy Game");
   await page.getByLabel("Brief or description").fill(BRIEF);
-  await page.getByLabel("Deadline").fill("2026-12-01T17:00");
+  await page.getByLabel("Deadline").fill(futureDeadline());
   await page.getByRole("button", { name: "Create draft" }).click();
   await expect(page).toHaveURL(/\/assignments\/[0-9a-f-]{36}$/);
   await expect(page.getByRole("heading", { name: "Build a Java Strategy Game" })).toBeVisible();

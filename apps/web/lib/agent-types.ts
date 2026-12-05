@@ -570,6 +570,10 @@ export function pendingAgentCheckpoint(
   run: AgentRunDetail | null,
 ): AgentCheckpoint | null {
   if (!run || !run.awaiting_checkpoint_id) return null;
+  // A finished run cannot be waiting on an answer. A snapshot can still carry a
+  // matching PENDING checkpoint while an answer is being committed; rendering
+  // it then asks the student to decide something the run already moved past.
+  if (isAgentRunFinished(run.status)) return null;
   return (
     run.checkpoints.find(
       (checkpoint) =>
