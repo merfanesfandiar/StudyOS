@@ -71,7 +71,12 @@ export type PlanStatus =
   | "ARCHIVED"
   | "STALE";
 
-export type PlanTrigger = "GENERATED" | "REGENERATED" | "EDITED" | "APPROVED";
+export type PlanTrigger =
+  | "GENERATED"
+  | "REGENERATED"
+  | "EDITED"
+  | "APPROVED"
+  | "VERIFICATION";
 
 export type PlanningRunStatus = "QUEUED" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
 
@@ -168,6 +173,25 @@ export interface ScheduleRisk {
   factors: string[];
 }
 
+export interface RemediationCriterion {
+  criterion_id: string | null;
+  title: string;
+  status: string;
+  score: number | null;
+  improvement: string | null;
+}
+
+/** What the learning loop added to this version, and from which run. */
+export interface RemediationSummary {
+  verification_run_id: string;
+  verdict: string | null;
+  gap_count: number;
+  task_keys: string[];
+  criteria: RemediationCriterion[];
+  requirement_codes: string[];
+  summary: string;
+}
+
 export interface WorkPlan {
   id: string;
   assignment_id: string;
@@ -206,6 +230,10 @@ export interface WorkPlan {
   used_fallback: boolean;
   /** One string per failed check, so the client can say *why* in its own words. */
   rejection_reasons: string[];
+  /** The verification run this version was planned from, if any. */
+  source_verification_run_id?: string | null;
+  /** The gaps this version set out to close. Null for an ordinary plan. */
+  remediation?: RemediationSummary | null;
 }
 
 /** A plan without its tasks, for list views. */
@@ -294,6 +322,8 @@ export interface PlanRegenerateInput {
   reason?: string;
   force?: boolean;
   preserve_user_edits?: boolean;
+  /** A completed verification run whose gaps the new version should close. */
+  verification_run_id?: string | null;
   planning_style?: PlanningStyle;
   guidance_level?: GuidanceLevel;
   session_length?: SessionLength;

@@ -57,6 +57,8 @@ function severityClass(severity: string): string {
 export function VerificationPanel({ assignmentId }: { assignmentId: string }) {
   const { t } = usePreferences();
   const [state, setState] = useState<PanelState>(INITIAL);
+  const [replanning, setReplanning] = useState(false);
+  const [replanNotice, setReplanNotice] = useState("");
 
   const load = useCallback(
     async (id: string) => {
@@ -133,6 +135,36 @@ export function VerificationPanel({ assignmentId }: { assignmentId: string }) {
     },
     [assignmentId, read, t],
   );
+
+  /**
+   * Close the loop: the server derives the gap set from the persisted run, so
+   * the client only names the run and never sends scores or a verdict.
+   */
+  const replan = useCallback(async () => {
+    const report = state.report;
+    if (!report?.gaps?.has_actionable_gaps) return;
+    setReplanning(true);
+    setReplanNotice("");
+    try {
+      await api.regeneratePlan(assignmentId, {
+        scope: "TASKS",
+        force: true,
+        verification_run_id: report.id,
+        reason: `verification ${report.id.slice(0, 8)}`,
+      });
+      setReplanNotice(t("verification.replanDone"));
+      // The plan panel is a sibling; it listens for this rather than both
+      // components owning a copy of the plan.
+      window.dispatchEvent(new Event("studyos:plan-updated"));
+    } catch {
+      setState((previous) => ({
+        ...previous,
+        error: t("verification.replanFailed"),
+      }));
+    } finally {
+      setReplanning(false);
+    }
+  }, [assignmentId, state.report, t]);
 
   if (state.loading) {
     return <LoadingState label={t("common.loading")} />;
@@ -252,6 +284,78 @@ export function VerificationPanel({ assignmentId }: { assignmentId: string }) {
               {(rubricSummary.ambiguities ?? []).length > 0 ? (
                 <Alert>{t("verification.rubricAmbiguous")}</Alert>
               ) : null}
+            </div>
+          ) : null}
+
+          {report.gaps ? (
+            <div data-testid="verification-gaps">
+              <h3 className="mb-2 text-sm font-semibold">{t("verification.gaps")}</h3>
+              <p className="text-sm">{report.gaps.summary}</p>
+              {report.gaps.has_actionable_gaps ? (
+                <div className="mt-2 space-y-2">
+                  <ul className="space-y-1 text-sm">
+                    {report.gaps.criteria
+                      .filter((criterion) => criterion.actionable)
+                      .slice(0, 8)
+                      .map((criterion) => (
+                        <li key={`${criterion.criterion_id ?? criterion.title}`}>
+                          <span className={severityClass(criterion.status === "FAILED" ? "HIGH" : "MEDIUM")}>
+                            {criterion.status}
+                          </span>{" "}
+                          <span className="font-medium">{criterion.title}</span>
+                          {criterion.improvement ? ` — ${criterion.improvement}` : ""}
+                        </li>
+                      ))}
+                  </ul>
+                  {report.gaps.requirements.some((row) => row.actionable) ? (
+                    <ul className="space-y-1 text-sm">
+                      {report.gaps.requirements
+                        .filter((row) => row.actionable)
+                        .slice(0, 8)
+                        .map((row) => (
+                          <li key={row.requirement_id}>
+                            <span className="font-medium">{row.code}</span>{" "}
+                            <span className={severityClass(row.status === "FAILED" ? "HIGH" : "MEDIUM")}>
+                              {row.status}
+                            </span>
+                            {row.title ? ` — ${row.title}` : ""}
+                          </li>
+                        ))}
+                    </ul>
+                  ) : null}
+                  {report.gaps.findings.length > 0 ? (
+                    <ul className="space-y-1 text-sm">
+                      {report.gaps.findings.slice(0, 5).map((finding) => (
+                        <li key={finding.id}>
+                          <span className={severityClass(finding.severity)}>{finding.severity}</span>{" "}
+                          {finding.title}
+                          {finding.recommendation ? ` — ${finding.recommendation}` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  <p className="text-xs text-[var(--color-muted,#6b7280)]">
+                    {t("verification.replanNote")}
+                  </p>
+                  <button
+                    type="button"
+                    className="rounded-md border px-3 py-1.5 text-sm font-medium disabled:opacity-50"
+                    disabled={replanning || state.busy}
+                    onClick={() => void replan()}
+                  >
+                    {replanning ? t("verification.replanning") : t("verification.replan")}
+                  </button>
+                  {replanNotice ? (
+                    <p className="text-sm text-[var(--color-success,#047857)]" role="status">
+                      {replanNotice}
+                    </p>
+                  ) : null}
+                </div>
+              ) : (
+                <p className="mt-1 text-sm text-[var(--color-muted,#6b7280)]">
+                  {t("verification.noGaps")}
+                </p>
+              )}
             </div>
           ) : null}
 

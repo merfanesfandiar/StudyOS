@@ -569,6 +569,10 @@ class PlanTrigger(StrEnum):
     REGENERATED = "REGENERATED"
     EDITED = "EDITED"
     APPROVED = "APPROVED"
+    #: Created from a verification run's gaps. Distinct from a generic
+    #: regeneration so the student can see the plan is a response to a check,
+    #: not a stylistic re-roll.
+    VERIFICATION = "VERIFICATION"
 
 
 # ---------------------------------------------------------------------------

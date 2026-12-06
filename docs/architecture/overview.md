@@ -252,6 +252,13 @@ cannot check, and rubric scores that are always labelled as estimates.
 See [verification.md](verification.md) for the validator registry, evidence
 model, API, and how to add a validator.
 
+A completed run's gaps can drive a new plan version: actionable criteria,
+requirements and high-severity findings become traceable `REVISE` tasks, while
+`UNVERIFIED` items are never treated as failures. The prior version is never
+mutated and the new one still needs approval.
+See [learning-loop.md](learning-loop.md) for the promotion, gap-projection and
+re-planning rules.
+
 ## ML intelligence
 
 The ML intelligence layer adds a narrow prediction layer over recorded task history: duration and

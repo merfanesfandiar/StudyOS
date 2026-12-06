@@ -170,13 +170,23 @@ def evaluate_rubric(
     return result
 
 
-def _linked_requirements(criterion: CriterionSnapshot) -> list[str]:
-    """Requirement codes mentioned in the criterion description, if any."""
-    description = (criterion.description or "").lower()
+def linked_requirement_codes(text: str | None) -> list[str]:
+    """Requirement codes mentioned in free text, normalised to ``REQ-###``.
+
+    The convention is deliberately discoverable rather than structural: a
+    criterion that names a requirement is linked to it. The same parser is used
+    by the learning loop, so the gap report cannot disagree with the score about
+    which requirements a criterion refers to.
+    """
     import re
 
-    codes = re.findall(r"\breq[-_ ]?(\d{1,3})\b", description)
+    codes = re.findall(r"\breq[-_ ]?(\d{1,3})\b", (text or "").lower())
     return [f"REQ-{code.zfill(3)}" for code in codes]
+
+
+def _linked_requirements(criterion: CriterionSnapshot) -> list[str]:
+    """Requirement codes mentioned in the criterion description, if any."""
+    return linked_requirement_codes(criterion.description)
 
 
 def _worst(statuses: Any) -> VerificationStatus:

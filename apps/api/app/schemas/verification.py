@@ -92,6 +92,82 @@ class RubricEvaluationResponse(BaseModel):
     improvement: str | None
 
 
+class CriterionGap(BaseModel):
+    """One rubric criterion's distance from full credit.
+
+    ``actionable`` is false for ``UNVERIFIED``: no evidence is a gap in
+    verification, not a failed criterion, and the learning loop never turns it
+    into a remediation task as though the work had been judged and found wanting.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    criterion_id: UUID | None = None
+    title: str
+    weight: float | None = None
+    status: str
+    score: float | None = Field(
+        description="Normalised 0–1 estimate. None means 'no evidence', never 'zero'."
+    )
+    justification: str = ""
+    improvement: str | None = None
+    requirement_codes: list[str] = Field(default_factory=list)
+    requirement_keys: list[str] = Field(default_factory=list)
+    actionable: bool = False
+
+
+class RequirementGap(BaseModel):
+    """One requirement verdict, with the planning-contract key when derivable."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    requirement_id: UUID
+    code: str
+    title: str | None = None
+    status: str
+    explanation: str = ""
+    contract_key: str | None = None
+    actionable: bool = False
+
+
+class FindingGap(BaseModel):
+    """A high-severity finding, kept separate from criterion scores."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: UUID
+    validator: str
+    severity: str
+    title: str
+    recommendation: str | None = None
+    requirement_codes: list[str] = Field(default_factory=list)
+    heuristic: bool = False
+
+
+class VerificationGapReport(BaseModel):
+    """Structured, traceable gaps for the learning loop.
+
+    This is a *read* of persisted verification results. It adds no score and no
+    judgement of its own: every number here came from a validator or the rubric
+    estimator, and every action is linked to the requirement code that produced
+    it. That constraint is what makes it safe to drive re-planning.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    run_id: UUID
+    assignment_id: UUID
+    verdict: str | None = None
+    completion_percentage: int = 0
+    has_actionable_gaps: bool = False
+    gap_count: int = 0
+    criteria: list[CriterionGap] = Field(default_factory=list)
+    requirements: list[RequirementGap] = Field(default_factory=list)
+    findings: list[FindingGap] = Field(default_factory=list)
+    summary: str = ""
+    limitations: list[str] = Field(default_factory=list)
+
+
 class VerificationReportResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -109,6 +185,9 @@ class VerificationReportResponse(BaseModel):
     rubric: list[RubricEvaluationResponse]
     previous_run_id: UUID | None
     comparison: dict[str, Any] | None = None
+    #: Gaps for the learning loop. Present only for a completed run; a run that
+    #: did not finish has no verdict worth planning from.
+    gaps: VerificationGapReport | None = None
     #: Server-built, validation-safe UI blocks for the Dynamic Agent Workspace.
     ui: dict[str, Any] | None = None
 

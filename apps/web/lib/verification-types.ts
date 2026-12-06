@@ -56,6 +56,54 @@ export type RubricEvaluation = {
   improvement: string | null;
 };
 
+export type CriterionGap = {
+  criterion_id: string | null;
+  title: string;
+  weight: number | null;
+  status: string;
+  score: number | null;
+  justification: string;
+  improvement: string | null;
+  requirement_codes: string[];
+  requirement_keys: string[];
+  /** False for UNVERIFIED: no evidence is not a failed criterion. */
+  actionable: boolean;
+};
+
+export type RequirementGap = {
+  requirement_id: string;
+  code: string;
+  title: string | null;
+  status: string;
+  explanation: string;
+  contract_key: string | null;
+  actionable: boolean;
+};
+
+export type FindingGap = {
+  id: string;
+  validator: string;
+  severity: string;
+  title: string;
+  recommendation: string | null;
+  requirement_codes: string[];
+  heuristic: boolean;
+};
+
+export type VerificationGapReport = {
+  run_id: string;
+  assignment_id: string;
+  verdict: string | null;
+  completion_percentage: number;
+  has_actionable_gaps: boolean;
+  gap_count: number;
+  criteria: CriterionGap[];
+  requirements: RequirementGap[];
+  findings: FindingGap[];
+  summary: string;
+  limitations: string[];
+};
+
 export type VerificationReport = VerificationRunSummary & {
   summary: Record<string, unknown>;
   findings: VerificationFinding[];
@@ -63,6 +111,8 @@ export type VerificationReport = VerificationRunSummary & {
   requirements: RequirementVerification[];
   rubric: RubricEvaluation[];
   comparison: { changes: { code: string; before: string; after: string }[] } | null;
+  /** Present only for a completed run. */
+  gaps?: VerificationGapReport | null;
 };
 
 export type VerificationTriggerInput = {

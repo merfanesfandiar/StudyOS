@@ -88,6 +88,7 @@ const TRIGGER_LABEL: Record<PlanTrigger, MessageKey> = {
   REGENERATED: "status.trigger.regenerated",
   EDITED: "status.trigger.edited",
   APPROVED: "status.trigger.approved",
+  VERIFICATION: "status.trigger.verification",
 };
 
 export function Badge({

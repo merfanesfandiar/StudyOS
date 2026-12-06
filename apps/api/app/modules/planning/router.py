@@ -33,7 +33,13 @@ from app.core.errors import AppError
 from app.core.logging import logger
 from app.db.session import get_db
 from app.models import AcademicWorkPlan, Assignment, AssignmentAnalysis, PlanTask, User
-from app.models.enums import AIMode, AuditEventType, PlanStatus, PlanTrigger
+from app.models.enums import (
+    AIMode,
+    AuditEventType,
+    PlanStatus,
+    PlanTrigger,
+    VerificationRunStatus,
+)
 from app.modules.analysis.service import (
     build_planning_contract,
     is_analysis_stale,
@@ -50,6 +56,7 @@ from app.modules.planning.complexity import score_complexity
 from app.modules.planning.graph import PlanGraphError
 from app.modules.planning.orchestrator import GenerationResult, generate_plan
 from app.modules.planning.planner import PlanningPreferences
+from app.modules.verification import service as verification_service
 from app.schemas.analysis import PlanningContractResponse
 from app.schemas.common import Page, PageParams, PageResponse
 from app.schemas.planning import (
@@ -68,6 +75,7 @@ from app.schemas.planning import (
     TaskUpdateRequest,
     WorkPlanResponse,
 )
+from app.schemas.verification import VerificationGapReport
 from app.services.events import record_audit
 
 router = APIRouter(prefix="/api/v1/assignments", tags=["Planning"])
@@ -230,6 +238,7 @@ async def _generate(
     trigger: PlanTrigger,
     reason: str,
     preserve: Sequence[PlanTask] = (),
+    verification: VerificationGapReport | None = None,
 ) -> GenerationResult:
     """Run generation, turning provider trouble into a stated outcome.
 
@@ -238,9 +247,7 @@ async def _generate(
     Only a configuration problem, or a provider failure with fallback disabled,
     surfaces as an error.
     """
-    selection = await _select_model(
-        db, assignment, contract, payload.ai_mode or AIMode.AUTO
-    )
+    selection = await _select_model(db, assignment, contract, payload.ai_mode or AIMode.AUTO)
     preferences = await _preferences_for(assignment, db, payload)
     provider = _provider(selection.model)
     try:
@@ -262,6 +269,7 @@ async def _generate(
             fallback_enabled=settings.planning_fallback_enabled,
             prompt_version=settings.llm_planner_prompt_version,
             force=payload.force,
+            verification=verification,
         )
     except (LLMError, PlanGraphError) as exc:
         code = getattr(exc, "code", None) or "PLAN_REJECTED"
@@ -440,6 +448,39 @@ async def regenerate_plan(
     if payload.preserve_user_edits:
         preserve = tuple(await service.user_authored_tasks(current.id, db))
 
+    # The learning loop's input is a verification run, never client-supplied
+    # scores. The run is loaded through workspace membership and must belong to
+    # this assignment, so one tenant cannot re-plan another's work from a gap
+    # report they can name but not read.
+    verification_report: VerificationGapReport | None = None
+    verification_run_id = payload.verification_run_id
+    if verification_run_id is not None:
+        verification_run = await verification_service.load_owned_run(
+            verification_run_id, user.id, db
+        )
+        if verification_run.assignment_id != assignment.id:
+            raise AppError(404, "VERIFICATION_RUN_NOT_FOUND", "Verification run not found.")
+        if verification_run.status != VerificationRunStatus.COMPLETED.value:
+            raise AppError(
+                409,
+                "VERIFICATION_NOT_COMPLETED",
+                "Only a completed verification run can drive re-planning.",
+                {"status": verification_run.status},
+            )
+        verification_report = await verification_service.build_gap_report(verification_run, db)
+        if not verification_report.has_actionable_gaps:
+            raise AppError(
+                409,
+                "NO_VERIFICATION_GAPS",
+                "That verification run found no actionable gaps to re-plan against.",
+                {
+                    "verification_run_id": str(verification_run.id),
+                    "unverified": sum(
+                        1 for item in verification_report.criteria if item.status == "UNVERIFIED"
+                    ),
+                },
+            )
+
     if payload.scope == "MILESTONES":
         # Re-deriving checkpoints is arithmetic over the stored graph, not
         # generation. Skipping the model here is the point of the scope: a
@@ -473,9 +514,23 @@ async def regenerate_plan(
         event_type=AuditEventType.PLAN_REGENERATION_REQUESTED,
         entity_type="AcademicWorkPlan",
         entity_id=current.id,
-        metadata={"from_version": current.version, "scope": payload.scope},
+        metadata={
+            "from_version": current.version,
+            "scope": payload.scope,
+            "verification_run_id": (
+                str(verification_run_id) if verification_run_id is not None else None
+            ),
+        },
     )
 
+    trigger = (
+        PlanTrigger.VERIFICATION if verification_report is not None else PlanTrigger.REGENERATED
+    )
+    reason = payload.reason or (
+        f"re-plan from verification run {verification_run_id}"
+        if verification_report is not None
+        else "regenerated"
+    )
     result = await _generate(
         db,
         assignment=assignment,
@@ -483,9 +538,10 @@ async def regenerate_plan(
         contract=contract,
         user=user,
         payload=payload,
-        trigger=PlanTrigger.REGENERATED,
-        reason=payload.reason or "regenerated",
+        trigger=trigger,
+        reason=reason,
         preserve=preserve,
+        verification=verification_report,
     )
     await record_audit(
         db,
@@ -500,6 +556,12 @@ async def regenerate_plan(
             "version": result.plan.version,
             "carried_tasks": len(preserve),
             "used_fallback": result.used_fallback,
+            "verification_run_id": (
+                str(verification_report.run_id) if verification_report is not None else None
+            ),
+            "verification_gap_count": (
+                verification_report.gap_count if verification_report is not None else None
+            ),
         },
     )
     await db.commit()
@@ -670,9 +732,7 @@ async def list_planning_runs(
     db: Db,
 ) -> PageResponse[PlanningRunResponse]:
     await load_owned_assignment(assignment_id, user.id, db)
-    return await service.list_runs(
-        assignment_id, db, page=params.page, page_size=params.page_size
-    )
+    return await service.list_runs(assignment_id, db, page=params.page, page_size=params.page_size)
 
 
 @router.get(
@@ -697,9 +757,7 @@ async def get_model_selection(
     preferences = await service.load_preferences(assignment.workspace_id, db)
     # The same selection path the generate route uses, so the answer here is the
     # answer generation will give. A separate scoring path would drift.
-    selection = await _select_model(
-        db, assignment, contract, AIMode(preferences.ai_mode)
-    )
+    selection = await _select_model(db, assignment, contract, AIMode(preferences.ai_mode))
     return ModelSelectionResponse(
         model_tier=selection.tier,
         model=selection.model,

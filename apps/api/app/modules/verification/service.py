@@ -54,8 +54,18 @@ from app.modules.verification.contracts import (
 )
 from app.modules.verification.pipeline import PipelineReport, VerificationPipeline
 from app.modules.verification.registry import ValidatorRegistry
-from app.modules.verification.rubric import RubricResult, evaluate_rubric
+from app.modules.verification.rubric import (
+    RubricResult,
+    evaluate_rubric,
+    linked_requirement_codes,
+)
 from app.modules.verification.validators import REGISTERED
+from app.schemas.verification import (
+    CriterionGap,
+    FindingGap,
+    RequirementGap,
+    VerificationGapReport,
+)
 from app.services.events import record_audit
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -125,9 +135,7 @@ async def build_assignment_snapshot(assignment: Assignment, db: AsyncSession) ->
     )
 
 
-async def _classified(
-    assignment: Assignment, db: AsyncSession
-) -> tuple[list[str], str | None]:
+async def _classified(assignment: Assignment, db: AsyncSession) -> tuple[list[str], str | None]:
     """Effective types/domain from the newest non-stale analysis, if any."""
     from app.models import AssignmentAnalysis
 
@@ -177,6 +185,276 @@ async def load_active_artifacts(assignment: Assignment, db: AsyncSession) -> lis
         if key not in best or artifact.revision > best[key].revision:
             best[key] = artifact
     return list(best.values())
+
+
+async def activate_run_artifacts(run: AgentRun, db: AsyncSession) -> int:
+    """Promote a completed run's newest artifacts to ``ACTIVE``.
+
+    Artifacts are written as ``DRAFT`` while the run is still producing them, and
+    verification only reads the active revision. Without this transition a
+    completed run's work was invisible to verification, so every post-run rubric
+    was scored from aggregate validator evidence instead of the actual output —
+    a silent correctness bug rather than a style choice.
+
+    Only drafts belonging to this run are promoted, and an older active revision
+    of the same ``(task_id, title)`` in the same assignment is superseded. This
+    keeps history readable while making "the current work" unambiguous.
+    """
+    if run.assignment_id is None:
+        return 0
+    artifacts = list(
+        await db.scalars(
+            select(AgentArtifact)
+            .where(AgentArtifact.run_id == run.id)
+            .order_by(AgentArtifact.created_at)
+        )
+    )
+    activated = 0
+    for artifact in artifacts:
+        if artifact.status != AgentArtifactStatus.DRAFT.value:
+            continue
+        previous = await db.scalars(
+            select(AgentArtifact)
+            .join(AgentRun, AgentArtifact.run_id == AgentRun.id)
+            .where(
+                AgentRun.assignment_id == run.assignment_id,
+                AgentArtifact.id != artifact.id,
+                AgentArtifact.task_id == artifact.task_id,
+                AgentArtifact.title == artifact.title,
+                AgentArtifact.status == AgentArtifactStatus.ACTIVE.value,
+            )
+        )
+        for old in previous:
+            old.status = AgentArtifactStatus.SUPERSEDED.value
+        artifact.status = AgentArtifactStatus.ACTIVE.value
+        activated += 1
+    if activated:
+        await db.flush()
+    return activated
+
+
+#: A criterion in one of these states represents work the verifier judged and
+#: found short of full credit. ``UNVERIFIED`` is deliberately absent.
+_ACTIONABLE_CRITERION_STATUSES = {"FAILED", "PARTIAL"}
+_ACTIONABLE_REQUIREMENT_STATUSES = {"FAILED", "PARTIAL"}
+_IMPORTANT_FINDING_SEVERITIES = {"CRITICAL", "HIGH"}
+
+
+async def build_gap_report(run: VerificationRun, db: AsyncSession) -> VerificationGapReport:
+    """Read persisted verification results as structured gaps.
+
+    The report is a *projection*, never a new judgement. Criterion scores come
+    from the persisted rubric rows (produced by ``evaluate_rubric``), requirement
+    statuses from ``RequirementVerification``, and findings from
+    ``VerificationFinding``. ``UNVERIFIED`` criteria are listed but not marked
+    actionable: no evidence means "not checked", not "failed".
+    """
+    if run.status != VerificationRunStatus.COMPLETED.value:
+        raise AppError(
+            409,
+            "VERIFICATION_NOT_COMPLETED",
+            "Only a completed verification run has gaps that can be planned from.",
+            {"status": run.status},
+        )
+
+    summary = run.summary_json or {}
+    limitations = [str(item) for item in (summary.get("limitations") or [])]
+    requirement_keys = await _requirement_key_map(run.assignment_id, db)
+
+    rubric_rows = list(
+        await db.scalars(select(RubricEvaluation).where(RubricEvaluation.run_id == run.id))
+    )
+    summary_criteria = {
+        str(item.get("criterion_id")): item
+        for item in ((summary.get("rubric") or {}).get("criteria") or [])
+        if item.get("criterion_id")
+    }
+    criteria_by_id: dict[UUID, EvaluationCriterion] = {}
+    if rubric_rows:
+        criteria_by_id = {
+            row.id: row
+            for row in await db.scalars(
+                select(EvaluationCriterion).where(
+                    EvaluationCriterion.id.in_([row.criterion_id for row in rubric_rows])
+                )
+            )
+        }
+
+    criteria: list[CriterionGap] = []
+    seen_criteria: set[str] = set()
+    for row in rubric_rows:
+        meta = summary_criteria.get(str(row.criterion_id), {})
+        criterion = criteria_by_id.get(row.criterion_id)
+        codes = linked_requirement_codes(criterion.description if criterion else None)
+        keys = [requirement_keys[code] for code in codes if code in requirement_keys]
+        status = row.status
+        score = row.score
+        actionable = status in _ACTIONABLE_CRITERION_STATUSES or (score is not None and score < 1.0)
+        criteria.append(
+            CriterionGap(
+                criterion_id=row.criterion_id,
+                title=str(meta.get("title") or (criterion.title if criterion else "Criterion")),
+                weight=meta.get("weight", float(criterion.weight) if criterion else None),
+                status=status,
+                score=score,
+                justification=row.justification,
+                improvement=row.improvement,
+                requirement_codes=codes,
+                requirement_keys=keys,
+                actionable=actionable,
+            )
+        )
+        seen_criteria.add(str(row.criterion_id))
+
+    # A completed run always persists its rubric rows, but a report written by an
+    # older version may only carry the summary. Reading it back is still honest:
+    # the values are exactly the ones that were stored at the time.
+    for criterion_id, meta in summary_criteria.items():
+        if criterion_id in seen_criteria:
+            continue
+        score = meta.get("score")
+        status = str(meta.get("status") or "UNVERIFIED")
+        criteria.append(
+            CriterionGap(
+                criterion_id=UUID(criterion_id) if criterion_id else None,
+                title=str(meta.get("title") or "Criterion"),
+                weight=meta.get("weight"),
+                status=status,
+                score=score,
+                justification=str(meta.get("justification") or ""),
+                improvement=meta.get("improvement"),
+                actionable=status in _ACTIONABLE_CRITERION_STATUSES
+                or (score is not None and float(score) < 1.0),
+            )
+        )
+
+    requirement_rows = list(
+        await db.scalars(
+            select(RequirementVerification).where(RequirementVerification.run_id == run.id)
+        )
+    )
+    requirement_meta: dict[UUID, AssignmentRequirement] = {}
+    if requirement_rows:
+        requirement_meta = {
+            row.id: row
+            for row in await db.scalars(
+                select(AssignmentRequirement).where(
+                    AssignmentRequirement.id.in_([row.requirement_id for row in requirement_rows])
+                )
+            )
+        }
+    requirements = [
+        RequirementGap(
+            requirement_id=row.requirement_id,
+            code=row.requirement_code,
+            title=(
+                requirement_meta[row.requirement_id].title
+                if row.requirement_id in requirement_meta
+                else None
+            ),
+            status=row.status,
+            explanation=row.explanation,
+            contract_key=requirement_keys.get(row.requirement_code.upper()),
+            actionable=row.status in _ACTIONABLE_REQUIREMENT_STATUSES,
+        )
+        for row in requirement_rows
+    ]
+
+    finding_rows = list(
+        await db.scalars(
+            select(VerificationFinding)
+            .where(
+                VerificationFinding.run_id == run.id,
+                VerificationFinding.severity.in_(sorted(_IMPORTANT_FINDING_SEVERITIES)),
+            )
+            .order_by(VerificationFinding.created_at)
+        )
+    )
+    findings = [
+        FindingGap(
+            id=row.id,
+            validator=row.validator_name,
+            severity=row.severity,
+            title=row.title,
+            recommendation=row.recommendation,
+            requirement_codes=[
+                str(code) for code in (row.requirement_codes or []) if str(code).strip()
+            ],
+            heuristic=row.heuristic,
+        )
+        for row in finding_rows
+    ]
+
+    actionable_criteria = [criterion for criterion in criteria if criterion.actionable]
+    actionable_requirements = [row for row in requirements if row.actionable]
+    gap_count = len(actionable_criteria) + len(actionable_requirements) + len(findings)
+    has_actionable_gaps = gap_count > 0
+
+    unverified = [criterion for criterion in criteria if criterion.status == "UNVERIFIED"]
+    if unverified:
+        limitations.append(
+            f"{len(unverified)} criterion/criteria have no connected evidence and are "
+            "UNVERIFIED, not failed. They are excluded from remediation tasks."
+        )
+    if not criteria:
+        limitations.append(
+            "No rubric criteria were scored for this run, so criterion-level gaps "
+            "could not be identified."
+        )
+    if not requirement_keys:
+        limitations.append(
+            "No analysis requirement keys were available, so gaps are not linked to plan tasks."
+        )
+
+    if has_actionable_gaps:
+        parts: list[str] = []
+        if actionable_criteria:
+            parts.append(f"{len(actionable_criteria)} criterion/criteria below full credit")
+        if actionable_requirements:
+            parts.append(f"{len(actionable_requirements)} requirement(s) failed or partial")
+        if findings:
+            parts.append(f"{len(findings)} high-severity finding(s)")
+        summary_text = "Verification gaps: " + ", ".join(parts) + "."
+    else:
+        summary_text = "The verification run found no actionable gaps to re-plan against."
+
+    criteria.sort(key=lambda item: (not item.actionable, -(item.weight or 0.0), item.title))
+    requirements.sort(key=lambda item: (not item.actionable, item.code))
+    return VerificationGapReport(
+        run_id=run.id,
+        assignment_id=run.assignment_id,
+        verdict=run.verdict,
+        completion_percentage=run.completion_percentage,
+        has_actionable_gaps=has_actionable_gaps,
+        gap_count=gap_count,
+        criteria=criteria,
+        requirements=requirements,
+        findings=findings,
+        summary=summary_text,
+        limitations=limitations,
+    )
+
+
+async def _requirement_key_map(assignment_id: UUID, db: AsyncSession) -> dict[str, str]:
+    """Map authoritative ``REQ-###`` codes to analysis-local planning keys.
+
+    Verification speaks in ``REQ-###``; planning tasks trace to the analysis's
+    ``R1``-style keys. ``NormalizedRequirement.source_reference`` is the bridge
+    and it is the only one, so a gap that cannot be mapped is left unlinked
+    rather than guessed at.
+    """
+    from app.modules.analysis.service import effective_payload, latest_analysis
+
+    analysis = await latest_analysis(assignment_id, db)
+    if analysis is None:
+        return {}
+    result: dict[str, str] = {}
+    for item in effective_payload(analysis).get("normalized_requirements", []) or []:
+        key = item.get("key")
+        reference = item.get("source_reference")
+        if isinstance(key, str) and isinstance(reference, str):
+            result[reference.upper()] = key
+    return result
 
 
 def artifact_snapshots(artifacts: list[AgentArtifact]) -> list[ArtifactSnapshot]:
@@ -496,15 +774,12 @@ async def list_runs(
         )
     )
     total = await db.scalar(select(func.count()).select_from(visible.subquery()))
-    rows = (
-        await db.scalars(
-            visible.order_by(VerificationRun.created_at.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
+    rows = await db.scalars(
+        visible.order_by(VerificationRun.created_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
     )
     return list(rows), int(total or 0)
-
 
 
 async def build_run_report(run: VerificationRun, db: AsyncSession) -> dict[str, Any]:
@@ -517,9 +792,7 @@ async def build_run_report(run: VerificationRun, db: AsyncSession) -> dict[str, 
         )
     )
     evidence = list(
-        await db.scalars(
-            select(VerificationEvidence).where(VerificationEvidence.run_id == run.id)
-        )
+        await db.scalars(select(VerificationEvidence).where(VerificationEvidence.run_id == run.id))
     )
     requirement_results = list(
         await db.scalars(
@@ -527,9 +800,7 @@ async def build_run_report(run: VerificationRun, db: AsyncSession) -> dict[str, 
         )
     )
     rubric_scores = list(
-        await db.scalars(
-            select(RubricEvaluation).where(RubricEvaluation.run_id == run.id)
-        )
+        await db.scalars(select(RubricEvaluation).where(RubricEvaluation.run_id == run.id))
     )
     report: dict[str, Any] = {
         "id": str(run.id),
@@ -598,11 +869,12 @@ async def build_run_report(run: VerificationRun, db: AsyncSession) -> dict[str, 
             warnings=(run.summary_json or {}).get("warnings", []),
             unverified=(run.summary_json or {}).get("unverified", []),
             requirements=[
-                {"code": row.requirement_code, "status": row.status}
-                for row in requirement_results
+                {"code": row.requirement_code, "status": row.status} for row in requirement_results
             ],
         ),
     }
+    if run.status == VerificationRunStatus.COMPLETED.value:
+        report["gaps"] = (await build_gap_report(run, db)).model_dump(mode="json")
     if run.previous_run_id:
         report["comparison"] = await compare_runs(run.previous_run_id, run, db)
     return report

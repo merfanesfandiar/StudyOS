@@ -462,6 +462,46 @@ describe("PlanPanel: generation history", () => {
   });
 });
 
+describe("PlanPanel: learning loop provenance", () => {
+  it("shows that a version came from a verification report, with the gaps it answers", async () => {
+    route({
+      "GET /api/v1/assignments/a1/plans": () =>
+        jsonResponse(
+          plan({
+            trigger: "VERIFICATION",
+            version: 2,
+            source_verification_run_id: "r1",
+            remediation: {
+              verification_run_id: "r1",
+              verdict: "PARTIAL",
+              gap_count: 3,
+              task_keys: ["X1", "X2"],
+              criteria: [
+                {
+                  criterion_id: "c1",
+                  title: "Argument quality",
+                  status: "FAILED",
+                  score: 0,
+                  improvement: "Add evidence for REQ-001.",
+                },
+              ],
+              requirement_codes: ["REQ-001"],
+              summary: "Added 2 remediation tasks.",
+            },
+          }),
+        ),
+      "GET /api/v1/assignments/a1/plans/runs?page=1&page_size=5": () => jsonResponse(page([])),
+    });
+    renderPanel();
+
+    const banner = await screen.findByTestId("plan-remediation");
+    expect(banner.textContent).toContain("Built from a verification report");
+    expect(banner.textContent).toContain("2 remediation task(s)");
+    expect(banner.textContent).toContain("3 recorded gap(s)");
+    expect(banner.textContent).toContain("Argument quality");
+  });
+});
+
 describe("PlanPanel: language", () => {
   it("renders in Persian and mirrors the document direction", async () => {
     window.localStorage.setItem("studyos.locale", "fa");

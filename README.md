@@ -192,15 +192,18 @@ clamped resources — and the default backend is `disabled`, which refuses rathe
 never chooses a command, an image or a path. See
 [docs/architecture/execution-isolation.md](docs/architecture/execution-isolation.md).
 
+Completed runs are graded against the assignment's `EvaluationCriterion` weights, and a completed
+verification run can drive a new plan version: actionable gaps become traceable `REVISE` tasks,
+`UNVERIFIED` checks are never treated as failures, and the new version still needs human approval.
+See [docs/architecture/verification.md](docs/architecture/verification.md) and
+[docs/architecture/learning-loop.md](docs/architecture/learning-loop.md).
+
 Deliberately not implemented yet: *unsandboxed* execution of arbitrary code, RAG and vector storage,
-verification-and-learning loops over produced artifacts, mastery mode, presentation generation,
-payment, social features, and collaboration between students. See
-[docs/architecture/future-ai.md](docs/architecture/future-ai.md) for the seams.
+mastery mode, presentation generation, payment, social features, and collaboration between
+students. See [docs/architecture/future-ai.md](docs/architecture/future-ai.md) for the seams.
 
 ## Future roadmap
 
-- **Verification and learning.** A checker grades produced artifacts against the existing
-  `EvaluationCriterion` weights and re-planning closes the loop the weights were built for.
 - **Object storage.** Uploads move behind the `StorageService` seam to a remote object store once
   the deployment is horizontally scaled.
 

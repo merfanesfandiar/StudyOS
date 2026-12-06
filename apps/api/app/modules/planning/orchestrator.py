@@ -45,6 +45,7 @@ from app.models.enums import PlanningRunStatus, PlanTrigger
 from app.modules.planning.complexity import score_complexity
 from app.modules.planning.graph import PlanGraphError, ValidatedGraph, validate_graph
 from app.modules.planning.planner import PlanningPreferences, synthesize_plan
+from app.modules.planning.remediation import RemediationOutcome, apply_remediation
 from app.modules.planning.service import (
     PlanGraphView,
     find_idempotent_plan,
@@ -56,6 +57,7 @@ from app.modules.planning.service import (
 )
 from app.schemas.analysis import PlanningContractResponse
 from app.schemas.planning import PlannerOutput
+from app.schemas.verification import VerificationGapReport
 
 #: Rough blended price per 1k tokens, used only to report a relative figure.
 #: A real deployment configures this per tier; the point of storing it at all is
@@ -118,6 +120,7 @@ async def generate_plan(
     fallback_enabled: bool = True,
     prompt_version: str = "academic_planner_v1",
     force: bool = False,
+    verification: VerificationGapReport | None = None,
 ) -> GenerationResult:
     """Produce a validated plan and persist it as a new version."""
     complexity = score_complexity(contract)
@@ -265,6 +268,37 @@ async def generate_plan(
         validated = validate_graph(proposed, contract)
         validation_warnings = list(validated.warnings)
 
+    # The learning loop runs after the model had its chance. A remediation task
+    # is a deterministic response to a persisted verdict, not a second opinion,
+    # so it is applied to whichever candidate won above and then revalidated as
+    # a whole graph.
+    remediation: RemediationOutcome | None = None
+    if verification is not None:
+        remediation = apply_remediation(
+            proposed, contract, verification, max_task_count=max_task_count
+        )
+        try:
+            validated = validate_graph(proposed, contract, max_task_count=max_task_count)
+            validation_warnings = list(validated.warnings)
+        except PlanGraphError as exc:
+            await attempt.rollback()
+            await _fail_run(
+                db,
+                run,
+                started=started,
+                token_usage=token_usage,
+                estimated_cost=cost,
+                code="REMEDIATION_PLAN_INVALID",
+                message="the plan could not absorb verification remediation tasks",
+            )
+            raise PlanGraphError(exc.violations) from exc
+        if not remediation.task_keys:
+            validation_warnings.append(
+                "verification gaps were not added as tasks; the plan already covers "
+                "them or has reached its task limit"
+            )
+
+    remediation_payload = _remediation_payload(verification, remediation)
     plan = await persist_plan(
         db,
         assignment=assignment,
@@ -278,9 +312,11 @@ async def generate_plan(
         idempotency_key=key,
         input_fingerprint=fingerprint,
         preserve=preserve,
-        changed_sections=_changed_sections(proposed, rejections),
+        changed_sections=_changed_sections(proposed, rejections, remediation),
         used_fallback=used_fallback,
         rejection_reasons=rejections,
+        source_verification_run_id=verification.run_id if verification is not None else None,
+        remediation_payload=remediation_payload,
     )
 
     warnings = list(validation_warnings)
@@ -406,7 +442,41 @@ async def _fail_run(
     )
 
 
-def _changed_sections(plan: PlannerOutput, rejections: list[str]) -> list[str]:
+def _remediation_payload(
+    verification: VerificationGapReport | None, remediation: RemediationOutcome | None
+) -> dict[str, Any] | None:
+    """The bounded record of what the learning loop did.
+
+    Stored on the plan so the response and the audit can explain the version
+    without re-reading verification history that may later be pruned.
+    """
+    if verification is None or remediation is None:
+        return None
+    return {
+        "verification_run_id": str(verification.run_id),
+        "verdict": verification.verdict,
+        "gap_count": verification.gap_count,
+        "task_keys": list(remediation.task_keys),
+        "criteria": [
+            {
+                "criterion_id": str(item.criterion_id) if item.criterion_id else None,
+                "title": item.title,
+                "status": item.status,
+                "score": item.score,
+                "improvement": item.improvement,
+            }
+            for item in remediation.criteria
+        ],
+        "requirement_codes": list(remediation.requirement_codes),
+        "summary": remediation.summary,
+    }
+
+
+def _changed_sections(
+    plan: PlannerOutput,
+    rejections: list[str],
+    remediation: RemediationOutcome | None = None,
+) -> list[str]:
     from app.modules.planning.service import (
         SECTION_EFFORT,
         SECTION_MILESTONES,
@@ -417,6 +487,8 @@ def _changed_sections(plan: PlannerOutput, rejections: list[str]) -> list[str]:
     sections = [SECTION_TASKS, SECTION_TRACEABILITY, SECTION_EFFORT]
     if plan.milestones:
         sections.append(SECTION_MILESTONES)
+    if remediation is not None and remediation.task_keys:
+        sections.append("remediation")
     if rejections:
         sections.append("rejected_model_output")
     return sections

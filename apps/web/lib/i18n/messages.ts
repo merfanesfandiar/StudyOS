@@ -324,6 +324,10 @@ export const en = {
   "plan.generateFailed": "The plan could not be generated.",
   "plan.approveFailed": "The plan could not be approved.",
   "plan.regenerateFailed": "The plan could not be regenerated.",
+  "plan.remediationTitle": "Built from a verification report",
+  "plan.remediationNotice":
+    "{count} remediation task(s) respond to {gaps} recorded gap(s).",
+  "plan.remediationLink": "See the verification report",
   "activity.user_registered": "User registered",
   "activity.assignment_created": "Assignment created",
   "activity.assignment_updated": "Assignment updated",
@@ -602,6 +606,7 @@ export const en = {
   "status.trigger.regenerated": "Regenerated",
   "status.trigger.edited": "Edited",
   "status.trigger.approved": "Approved",
+  "status.trigger.verification": "From verification",
 
   "status.style.minimal": "Minimal",
   "status.style.balanced": "Balanced",
@@ -1175,6 +1180,14 @@ export const en = {
   "verification.weightedTotal": "Estimated weighted score: {percent}%",
   "verification.rubricAmbiguous":
     "The rubric is incomplete, so no weighted total was computed.",
+  "verification.gaps": "Gaps the learning loop can act on",
+  "verification.noGaps": "This run found no actionable gaps.",
+  "verification.replan": "Re-plan from these gaps",
+  "verification.replanning": "Re-planning…",
+  "verification.replanNote":
+    "Re-planning creates a new plan version with remediation tasks and leaves this report and the current plan untouched until you approve the new version.",
+  "verification.replanDone": "A new plan version was created. Review and approve it below.",
+  "verification.replanFailed": "The plan could not be re-planned from this report.",
   "verification.limitations": "What could not be verified",
 
   // Agent Workspace
@@ -1600,6 +1613,10 @@ export const fa: Catalogue = {
   "plan.generateFailed": "برنامه تولید نشد.",
   "plan.approveFailed": "برنامه تأیید نشد.",
   "plan.regenerateFailed": "برنامه بازتولید نشد.",
+  "plan.remediationTitle": "ساخته‌شده از گزارش راستی‌آزمایی",
+  "plan.remediationNotice":
+    "{count} کار اصلاحی به {gaps} شکاف ثبت‌شده پاسخ می‌دهد.",
+  "plan.remediationLink": "مشاهدهٔ گزارش راستی‌آزمایی",
   "activity.user_registered": "ثبت‌نام کاربر",
   "activity.assignment_created": "ایجاد تکلیف",
   "activity.assignment_updated": "ویرایش تکلیف",
@@ -1873,6 +1890,7 @@ export const fa: Catalogue = {
   "status.trigger.regenerated": "بازسازی‌شده",
   "status.trigger.edited": "ویرایش‌شده",
   "status.trigger.approved": "تأییدشده",
+  "status.trigger.verification": "برگرفته از راستی‌آزمایی",
 
   "status.style.minimal": "حداقلی",
   "status.style.balanced": "متوازن",
@@ -2434,6 +2452,14 @@ export const fa: Catalogue = {
   "verification.weightedTotal": "نمرهٔ وزنی برآوردی: {percent} درصد",
   "verification.rubricAmbiguous":
     "روبریک ناقص است، بنابراین نمرهٔ وزنی کل محاسبه نشد.",
+  "verification.gaps": "شکاف‌هایی که حلقهٔ یادگیری می‌تواند روی آن‌ها کار کند",
+  "verification.noGaps": "این اجرا شکاف قابل‌اقدامی پیدا نکرد.",
+  "verification.replan": "بازبرنامه‌ریزی از روی این شکاف‌ها",
+  "verification.replanning": "در حال بازبرنامه‌ریزی…",
+  "verification.replanNote":
+    "بازبرنامه‌ریزی نسخهٔ جدیدی از برنامه با کارهای اصلاحی می‌سازد و این گزارش و برنامهٔ فعلی را تا تأیید نسخهٔ جدید دست‌نخورده نگه می‌دارد.",
+  "verification.replanDone": "نسخهٔ جدیدی از برنامه ساخته شد. آن را در پایین بررسی و تأیید کنید.",
+  "verification.replanFailed": "بازبرنامه‌ریزی از روی این گزارش ممکن نشد.",
   "verification.limitations": "چیزهایی که راستی‌آزمایی نشد",
 
   // Agent Workspace

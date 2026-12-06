@@ -101,6 +101,19 @@ export function usePlan(assignmentId: string, t: Translate) {
     };
   }, [assignmentId, read, t]);
 
+  /**
+   * The verification panel is a sibling, and re-planning from it creates a new
+   * version. This event keeps both surfaces on the server's answer without
+   * lifting the plan into a third shared store.
+   */
+  useEffect(() => {
+    function onPlanUpdated() {
+      void read(assignmentId).catch(() => undefined);
+    }
+    window.addEventListener("studyos:plan-updated", onPlanUpdated);
+    return () => window.removeEventListener("studyos:plan-updated", onPlanUpdated);
+  }, [assignmentId, read]);
+
   /** Every mutation returns the whole plan, so the view follows the server. */
   const run = useCallback(
     async (

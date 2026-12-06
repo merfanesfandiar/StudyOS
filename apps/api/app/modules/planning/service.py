@@ -80,6 +80,7 @@ from app.schemas.planning import (
     PlanningRunResponse,
     PlanRiskResponse,
     PlanSummaryResponse,
+    RemediationSummaryResponse,
     ScheduleRiskResponse,
     TaskResponse,
     VerificationPointResponse,
@@ -478,6 +479,8 @@ async def persist_plan(
     changed_sections: Sequence[str] = (),
     used_fallback: bool = False,
     rejection_reasons: Sequence[str] = (),
+    source_verification_run_id: UUID | None = None,
+    remediation_payload: dict[str, Any] | None = None,
 ) -> AcademicWorkPlan:
     """Write a validated plan as a new version.
 
@@ -501,12 +504,14 @@ async def persist_plan(
             plan_output,
             requirement_count=len(contract.requirements),
             deliverable_count=len(contract.deliverables),
+            remediation_payload=remediation_payload,
         ),
         estimated_effort=plan_output.estimated_effort.value,
         min_minutes=plan_output.min_minutes,
         max_minutes=plan_output.max_minutes,
         idempotency_key=idempotency_key,
         input_fingerprint=input_fingerprint,
+        source_verification_run_id=source_verification_run_id,
     )
     plan.payload = {
         **(plan.payload or {}),
@@ -545,15 +550,20 @@ async def persist_plan(
 
 
 def _plan_payload(
-    plan_output: PlannerOutput, *, requirement_count: int, deliverable_count: int
+    plan_output: PlannerOutput,
+    *,
+    requirement_count: int,
+    deliverable_count: int,
+    remediation_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The parts of a plan that are planning metadata rather than relational data.
 
     Milestones and dependencies are real tables. Verification points, risks and
     objectives are not queried by anything, so they live in the payload instead of
-    earning three more tables.
+    earning three more tables. Remediation is the bounded record of which
+    verification run this version answered, kept here for the same reason.
     """
-    return {
+    payload = {
         "verification_points": [
             item.model_dump(mode="json") for item in plan_output.verification_points
         ],
@@ -564,6 +574,9 @@ def _plan_payload(
         "requirement_count": requirement_count,
         "deliverable_count": deliverable_count,
     }
+    if remediation_payload is not None:
+        payload["remediation"] = remediation_payload
+    return payload
 
 
 async def _insert_task(
@@ -1315,6 +1328,12 @@ def build_plan_response(
         # instead of pattern-matching an English sentence the server may reword.
         used_fallback=bool(payload.get("used_fallback", False)),
         rejection_reasons=list(payload.get("rejection_reasons", []))[:5],
+        source_verification_run_id=plan.source_verification_run_id,
+        remediation=(
+            RemediationSummaryResponse.model_validate(payload["remediation"])
+            if payload.get("remediation")
+            else None
+        ),
     )
 
 

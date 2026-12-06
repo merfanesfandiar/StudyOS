@@ -3478,6 +3478,10 @@ async def _verify_completed_run(db: AsyncSession, run: AgentRun, user: User) -> 
         assignment = await db.get(Assignment, run.assignment_id)
         if assignment is None:
             return
+        # The run wrote drafts; verification reads the active revision. Promote
+        # them first, or the rubric would grade aggregate evidence instead of the
+        # work this run actually produced.
+        await verification_service.activate_run_artifacts(run, db)
         artifacts = await verification_service.load_active_artifacts(assignment, db)
         run_artifacts = [a for a in artifacts if a.run_id == run.id]
         scoped_ids = frozenset(a.id for a in run_artifacts) or None

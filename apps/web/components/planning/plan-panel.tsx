@@ -186,6 +186,42 @@ export function PlanPanel({ assignmentId }: { assignmentId: string }) {
         )}
 
         {/*
+          The learning loop's provenance. A version built from a verification
+          report says so, with the gap count it is responding to, so the student
+          can tell "the checker found these" from "the planner felt like it".
+        */}
+        {plan.remediation ? (
+          <div
+            className="rounded-[var(--radius-control)] bg-[var(--color-info-soft)] px-3 py-2 text-sm text-[var(--color-info)]"
+            data-testid="plan-remediation"
+            role="status"
+          >
+            <p className="font-semibold">{t("plan.remediationTitle")}</p>
+            <p>
+              {t("plan.remediationNotice", {
+                count: plan.remediation.task_keys.length,
+                gaps: plan.remediation.gap_count,
+              })}
+            </p>
+            {plan.remediation.criteria.length > 0 ? (
+              <ul className="mt-1 list-disc ps-5">
+                {plan.remediation.criteria.slice(0, 5).map((criterion) => (
+                  <li key={`${criterion.criterion_id ?? criterion.title}`}>
+                    {criterion.title} · {criterion.status}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            <a
+              className="mt-1 inline-block font-semibold underline"
+              href="#verification-heading"
+            >
+              {t("plan.remediationLink")}
+            </a>
+          </div>
+        ) : null}
+
+        {/*
           Warnings the panel has not already rendered. The fallback prose is
           excluded because the structured notice above says the same thing in the
           reader's language, and showing both means the same fact appears once

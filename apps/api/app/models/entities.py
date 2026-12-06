@@ -911,6 +911,10 @@ class AcademicWorkPlan(TimestampMixin, Base):
             "status",
         ),
         Index("ix_academic_work_plans_plan_status", "status"),
+        Index(
+            "ix_academic_work_plans_source_verification_run_id",
+            "source_verification_run_id",
+        ),
         CheckConstraint(
             "status IN ('DRAFT','GENERATING','READY_FOR_REVIEW','APPROVED',"
             "'IN_PROGRESS','COMPLETED','ARCHIVED','STALE')",
@@ -984,6 +988,20 @@ class AcademicWorkPlan(TimestampMixin, Base):
     #: observability ('did the prompt change between versions?') and
     #: deliberately not unique.
     input_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: The verification run this version was planned from, when it closed a
+    #: learning loop. ``SET NULL`` because deleting a verification history must
+    #: not delete the student's plan; the plan simply stops claiming a source.
+    source_verification_run_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        # Explicit short name: the naming convention would produce an
+        # identifier longer than PostgreSQL's 63-character limit.
+        ForeignKey(
+            "verification_runs.id",
+            ondelete="SET NULL",
+            name="fk_academic_work_plans_source_verification_run",
+        ),
+        nullable=True,
+    )
 
     assignment: Mapped[Assignment] = relationship(back_populates="plans")
     analysis: Mapped[AssignmentAnalysis | None] = relationship(foreign_keys=[analysis_id])

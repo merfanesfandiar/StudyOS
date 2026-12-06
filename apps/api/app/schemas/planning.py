@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.enums import (
     AcademicTaskPriority,
@@ -224,6 +224,9 @@ class PlanRegenerateRequest(BaseModel):
     #: the new version. When true, the new version is entirely the planner's.
     preserve_user_edits: bool = True
     idempotency_key: str | None = Field(default=None, min_length=8, max_length=64)
+    #: A completed verification run whose gaps this version should close. The
+    #: server derives the gap set; the client cannot supply scores or a verdict.
+    verification_run_id: UUID | None = None
 
     @field_validator("scope")
     @classmethod
@@ -232,6 +235,15 @@ class PlanRegenerateRequest(BaseModel):
         if value not in allowed:
             raise ValueError(f"scope must be one of {sorted(allowed)}")
         return value
+
+    @model_validator(mode="after")
+    def _verification_needs_task_regeneration(self) -> PlanRegenerateRequest:
+        if self.verification_run_id is not None and self.scope == "MILESTONES":
+            raise ValueError(
+                "verification_run_id cannot be combined with scope=MILESTONES: that "
+                "scope re-derives checkpoints only and cannot add remediation tasks"
+            )
+        return self
 
 
 class PlanApproveRequest(BaseModel):
@@ -473,6 +485,36 @@ class ScheduleRiskResponse(BaseModel):
     factors: list[str] = Field(default_factory=list)
 
 
+class RemediationCriterionResponse(BaseModel):
+    """One verification-aware criterion a remediation version responds to."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    criterion_id: UUID | None = None
+    title: str
+    status: str
+    score: float | None = None
+    improvement: str | None = None
+
+
+class RemediationSummaryResponse(BaseModel):
+    """What the learning loop added to this plan, and why.
+
+    Rendered as evidence, not as a grade: ``verdict`` and ``gap_count`` are the
+    verifier's, and every remediation task is traceable to a requirement code.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    verification_run_id: UUID
+    verdict: str | None = None
+    gap_count: int = 0
+    task_keys: list[str] = Field(default_factory=list)
+    criteria: list[RemediationCriterionResponse] = Field(default_factory=list)
+    requirement_codes: list[str] = Field(default_factory=list)
+    summary: str = ""
+
+
 class WorkPlanResponse(APIModel):
     """A plan version, fully resolved for the client."""
 
@@ -507,6 +549,10 @@ class WorkPlanResponse(APIModel):
     #: Why the model's proposal was rejected, when it was. One string per failed
     #: check, so a client can say *why* without parsing prose.
     rejection_reasons: list[str] = Field(default_factory=list)
+    #: The verification run this version was planned from, if any.
+    source_verification_run_id: UUID | None = None
+    #: The gaps this version set out to close. None for an ordinary plan.
+    remediation: RemediationSummaryResponse | None = None
 
 
 class PlanSummaryResponse(BaseModel):

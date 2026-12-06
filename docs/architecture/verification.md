@@ -120,13 +120,19 @@ tenant-scoped (`workspace_id` denormalised), idempotency-keyed per assignment,
 and carry `previous_run_id` for re-verification comparisons. Report bodies are
 bounded structured JSON; artifact content is never duplicated into them.
 
+`0021_plan_verification_source` adds
+`academic_work_plans.source_verification_run_id` so a re-planned version can
+name the verification run it responded to (`ON DELETE SET NULL`; clearing
+verification history never deletes a plan).
+
 ## Agent Runtime integration
 
 When an agent run completes, `_verify_completed_run` in
-`app/modules/agent/service.py` triggers verification of that run's artifacts
-(idempotent via `agent_run:<id>`). Verification failure is logged and audited
-but cannot change the agent run's own terminal state — the two state machines
-are independent by design.
+`app/modules/agent/service.py` first promotes that run's `DRAFT` artifacts to
+`ACTIVE` (superseding any older active revision of the same deliverable), then
+triggers verification of the active set (idempotent via `agent_run:<id>`).
+Verification failure is logged and audited but cannot change the agent run's
+own terminal state — the two state machines are independent by design.
 
 ## API
 
@@ -134,7 +140,7 @@ are independent by design.
 |---|---|
 | `POST /api/v1/assignments/{id}/verification` | Trigger full/partial/artifact/requirement/re-verification |
 | `GET /api/v1/assignments/{id}/verification` | Paginated run list |
-| `GET /api/v1/assignments/{id}/verification/{run_id}` | Full machine-readable report (findings, evidence, requirement verdicts, rubric, comparison) |
+| `GET /api/v1/assignments/{id}/verification/{run_id}` | Full machine-readable report (findings, evidence, requirement verdicts, rubric, comparison, and `gaps` for completed runs) |
 | `POST /api/v1/assignments/{id}/verification/{run_id}/cancel` | Cancel a pending run only |
 
 All routes scope through workspace membership and return 404 for invisible ids.
@@ -149,6 +155,19 @@ All routes scope through workspace membership and return 404 for invisible ids.
   never by client-supplied tenant ids.
 * Artifact content is bounded (`100k` chars per artifact for parsing), and
   math evaluation is an allowlist AST evaluator — no `eval`.
+
+## Learning loop
+
+A completed run exposes a structured `gaps` projection (criteria,
+requirements, high-severity findings). The projection adds no judgement:
+`UNVERIFIED` items are listed but never marked actionable, and `REQ-###` codes
+are bridged to plan keys through `NormalizedRequirement.source_reference`.
+
+`POST /plans/regenerate` with `verification_run_id` turns those gaps into
+traceable `REVISE` tasks (`X#` keys) in a new plan version, `trigger =
+VERIFICATION`, still awaiting human approval. The previous version is never
+mutated. See [learning-loop.md](learning-loop.md) for the full flow, the
+versioning rules and the honesty constraints.
 
 ## Known limitations (deliberate, not hidden)
 
@@ -186,3 +205,7 @@ All routes scope through workspace membership and return 404 for invisible ids.
   artifact revision → re-verification → `VERIFIED` → the report's comparison
   records `FAILED → VERIFIED` against the previous run.
 * Cross-tenant access returns 404; idempotency keys return the same run.
+
+`tests/test_learning_loop.py` covers the loop itself: artifact promotion, gap
+extraction (`UNVERIFIED` is not a failure), `REQ-### → R#` mapping and
+re-planning versioning. See [learning-loop.md](learning-loop.md).
