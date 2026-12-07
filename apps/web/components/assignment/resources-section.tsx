@@ -5,6 +5,7 @@ import { api } from "@/lib/api";
 import { errorMessage } from "@/lib/error-message";
 import { formatFileSize } from "@/lib/format";
 import type { MessageKey } from "@/lib/i18n/messages";
+import type { IngestionJob } from "@/lib/memory-types";
 import type { AssignmentSpecification, Document } from "@/lib/types";
 import { usePreferences } from "@/components/preferences-provider";
 import { Alert } from "@/components/ui";
@@ -24,6 +25,9 @@ export function ResourcesSection({
   // broke, and each operation has its own way of saying so.
   const [failure, setFailure] = useState<{ caught: unknown; key: MessageKey } | null>(null);
   const [notice, setNotice] = useState("");
+  // The latest ingestion attempt for a document, kept only after the student
+  // explicitly triggers indexing. Nothing is indexed automatically on upload.
+  const [jobs, setJobs] = useState<Record<string, IngestionJob>>({});
   const { t, formatDate } = usePreferences();
   const { resources, assignment } = specification;
 
@@ -53,6 +57,20 @@ export function ResourcesSection({
       await api.downloadDocument(item.id, item.filename);
     } catch (caught) {
       setFailure({ caught, key: "resources.downloadFailed" });
+    }
+  }
+
+  async function index(item: Document) {
+    setPending(item.id);
+    setFailure(null);
+    setNotice("");
+    try {
+      const job = await api.ingestDocument(item.id);
+      setJobs((previous) => ({ ...previous, [item.id]: job }));
+    } catch (caught) {
+      setFailure({ caught, key: "resources.indexFailed" });
+    } finally {
+      setPending(null);
     }
   }
 
@@ -109,8 +127,33 @@ export function ResourcesSection({
               <p className="mt-1 text-xs text-[var(--color-ink-subtle)]">
                 {formatFileSize(item.size)} · {item.mime_type} · {formatDate(item.created_at)}
               </p>
+              {jobs[item.id] && (
+                <p className="mt-1 text-xs text-[var(--color-ink-muted)]" data-testid="ingestion-status">
+                  <span className="font-mono text-[10px]" dir="ltr">
+                    {jobs[item.id].status}
+                  </span>{" "}
+                  ·{" "}
+                  {t("resources.indexSummary", {
+                    chunks: jobs[item.id].chunk_count,
+                    embedded: jobs[item.id].embedded_count,
+                  })}
+                  {jobs[item.id].last_error && (
+                    <span className="block text-[10px] text-[var(--color-critical)]">
+                      {jobs[item.id].last_error}
+                    </span>
+                  )}
+                </p>
+              )}
             </div>
             <div className="flex shrink-0 gap-2">
+              <button
+                className="btn-ghost"
+                disabled={pending === item.id}
+                onClick={() => void index(item)}
+                type="button"
+              >
+                {pending === item.id ? t("resources.indexing") : t("resources.index")}
+              </button>
               <button
                 className="btn-secondary"
                 onClick={() => void download(item)}

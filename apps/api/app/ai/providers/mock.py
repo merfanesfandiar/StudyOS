@@ -38,6 +38,8 @@ class MockLLMProvider(LLMProvider):
             return self._execute(request)
         if "planner_input" in request.metadata:
             return self._plan(request)
+        if "rag_input" in request.metadata:
+            return self._rag(request)
         return self._analyze(request)
 
     # -- Phase 5: the agent runtime ------------------------------------
@@ -96,6 +98,43 @@ class MockLLMProvider(LLMProvider):
         payload = request.metadata.get("analyzer_input") or {}
         include_questions = bool(request.metadata.get("include_questions", True))
         result = heuristics.analyze(payload, include_questions=include_questions)
+        return self._respond(result, request)
+
+    def _rag(self, request: LLMRequest) -> LLMResponse:
+        """Answer from the supplied evidence, deterministically.
+
+        It quotes the opening of the best-ranked chunk and cites it. That is a
+        real extractive answer over real stored text — not a canned fixture —
+        so citation assembly, verification and abstention are exercised
+        offline exactly as they are in production.
+        """
+        payload = request.metadata.get("rag_input") or {}
+        evidence = payload.get("evidence") or []
+        if not evidence:
+            result = {
+                "answer": "No stored evidence matched the question.",
+                "citations": [],
+                "abstained": True,
+                "external_knowledge": False,
+                "confidence": 0.0,
+            }
+            return self._respond(result, request)
+        first = evidence[0]
+        text = " ".join(str(first.get("text", "")).split())
+        # Two sentences, bounded, so the quote is readable and does not grow
+        # with the chunk size.
+        sentences = text.split(". ")
+        excerpt = ". ".join(sentences[:2]).strip()
+        if excerpt and not excerpt.endswith((".", "!", "?")):
+            excerpt += "."
+        locator = str(first.get("locator") or "the stored source")
+        result = {
+            "answer": f"According to {locator}: {excerpt} [1]",
+            "citations": [1],
+            "abstained": False,
+            "external_knowledge": False,
+            "confidence": 0.6,
+        }
         return self._respond(result, request)
 
     def _plan(self, request: LLMRequest) -> LLMResponse:

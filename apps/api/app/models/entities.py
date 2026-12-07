@@ -57,6 +57,7 @@ from app.models.enums import (
     ConversationStatus,
     DeliverableStatus,
     DeliverableType,
+    DocumentIngestionStatus,
     EffortLevel,
     ExecutionArtifactKind,
     ExecutionAttemptStatus,
@@ -64,6 +65,10 @@ from app.models.enums import (
     ExecutionJobStatus,
     ExecutionType,
     GuidanceLevel,
+    MemoryReviewStatus,
+    MemoryScope,
+    MemorySensitivity,
+    MemorySourceType,
     MessageKind,
     MLModelStatus,
     ModelTier,
@@ -78,6 +83,7 @@ from app.models.enums import (
     RequirementPriority,
     RequirementStatus,
     RequirementType,
+    RetrievalMode,
     SessionLength,
     TechnologyCategory,
     VerificationRunStatus,
@@ -2844,3 +2850,360 @@ class MLOutcome(Base):
     )
 
     prediction: Mapped[MLPrediction] = relationship()
+
+
+# ---------------------------------------------------------------------------
+# Phase 12: academic memory and retrieval-augmented generation.
+#
+# Storage is deliberately relational. The corpus that matters here is one
+# student's courses and assignments, not a web-scale collection, so candidates
+# are filtered in SQL by workspace/course/assignment and scored in process.
+# There is no second datastore whose filters could disagree with this one.
+# ---------------------------------------------------------------------------
+
+
+class DocumentVersion(Base):
+    """One immutable parsed source of a document.
+
+    A document row is the upload; a version is the exact bytes an index was
+    built from. Re-ingesting changed bytes creates a new version rather than
+    rewriting history, so a citation can always name the version it read.
+    """
+
+    __tablename__ = "document_versions"
+    __table_args__ = (
+        UniqueConstraint("document_id", "version", name="uq_document_versions_version"),
+        Index("ix_document_versions_document_id", "document_id"),
+        Index("ix_document_versions_sha256", "sha256"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    document_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size: Mapped[int] = mapped_column(Integer, nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(120), nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    extraction_version: Mapped[str] = mapped_column(String(40), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class DocumentIngestionJob(Base):
+    """The recorded outcome of one ingestion attempt.
+
+    ``idempotency_key`` hashes the source bytes, parser version, chunker
+    version and embedding identity. Re-posting the same document therefore
+    returns the existing READY job instead of duplicating chunks, while a
+    changed chunker or embedding model produces a new index over the same
+    version.
+    """
+
+    __tablename__ = "document_ingestion_jobs"
+    __table_args__ = (
+        UniqueConstraint(
+            "document_id", "idempotency_key", name="uq_document_ingestion_jobs_key"
+        ),
+        Index("ix_document_ingestion_jobs_document_id", "document_id"),
+        Index("ix_document_ingestion_jobs_status", "status"),
+        CheckConstraint(
+            "status IN ('PENDING','PROCESSING','READY','PARTIAL','UNSUPPORTED','FAILED')",
+            name="ck_document_ingestion_jobs_status",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=time_ordered_uuid
+    )
+    document_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
+    )
+    document_version_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("document_versions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=DocumentIngestionStatus.PENDING.value
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    idempotency_key: Mapped[str] = mapped_column(String(120), nullable=False)
+    #: Stable machine-readable reason. ``None`` on success.
+    failure_code: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    section_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    embedded_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    token_estimate: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    embedding_model: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    embedding_version: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    embedding_dimension: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class DocumentSection(Base):
+    """A located structural unit: page, slide, sheet or heading."""
+
+    __tablename__ = "document_sections"
+    __table_args__ = (
+        UniqueConstraint(
+            "document_version_id", "ordinal", name="uq_document_sections_ordinal"
+        ),
+        Index("ix_document_sections_document_id", "document_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    document_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
+    )
+    document_version_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("document_versions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    ordinal: Mapped[int] = mapped_column(Integer, nullable=False)
+    heading: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    level: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    page_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    page_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    char_start: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    char_end: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class DocumentChunk(Base):
+    """A retrievable span, carrying the filters that isolate it.
+
+    ``workspace_id``/``course_id``/``assignment_id`` are denormalised on the
+    chunk on purpose. Retrieval filters these columns in SQL, so a query cannot
+    even load another tenant's rows to score them; a join-only design would put
+    isolation in application code after the fact.
+    """
+
+    __tablename__ = "document_chunks"
+    __table_args__ = (
+        UniqueConstraint(
+            "document_version_id", "ordinal", name="uq_document_chunks_ordinal"
+        ),
+        Index("ix_document_chunks_document_id", "document_id"),
+        Index("ix_document_chunks_scope", "workspace_id", "course_id", "assignment_id"),
+        Index("ix_document_chunks_content_hash", "content_hash"),
+        Index("ix_document_chunks_section_id", "section_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    document_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
+    )
+    document_version_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("document_versions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    section_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("document_sections.id", ondelete="SET NULL"), nullable=True
+    )
+    workspace_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    course_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("courses.id", ondelete="CASCADE"), nullable=False
+    )
+    assignment_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("assignments.id", ondelete="CASCADE"), nullable=False
+    )
+    ordinal: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    char_start: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    char_end: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    page: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    token_estimate: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    chunker_version: Mapped[str] = mapped_column(String(40), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ChunkEmbedding(Base):
+    """A vector and the exact identity of the space it lives in.
+
+    Uniqueness is ``(chunk_id, model, model_version)``: re-embedding the same
+    chunk with a new model adds a row, and retrieval reads only rows matching
+    the configured identity. Mixing spaces is therefore impossible to do by
+    accident and visible when it happens deliberately.
+    """
+
+    __tablename__ = "chunk_embeddings"
+    __table_args__ = (
+        UniqueConstraint(
+            "chunk_id", "model", "model_version", name="uq_chunk_embeddings_identity"
+        ),
+        Index("ix_chunk_embeddings_space", "model", "model_version", "dimension"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    chunk_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("document_chunks.id", ondelete="CASCADE"), nullable=False
+    )
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    model_version: Mapped[str] = mapped_column(String(40), nullable=False)
+    dimension: Mapped[int] = mapped_column(Integer, nullable=False)
+    vector: Mapped[list[float]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class AcademicMemory(Base):
+    """One reviewable memory row.
+
+    Provenance is not a label added at render time: ``source_type`` is stored,
+    and a model summary cannot become a student fact by being displayed. The
+    owner (``user_id``) can always edit or delete it, and ``superseded_by_id``
+    keeps a conflict visible instead of silently overwriting the prior value.
+    """
+
+    __tablename__ = "academic_memories"
+    __table_args__ = (
+        Index("ix_academic_memories_workspace_user", "workspace_id", "user_id", "category"),
+        Index("ix_academic_memories_workspace_assignment", "workspace_id", "assignment_id"),
+        Index("ix_academic_memories_workspace_course", "workspace_id", "course_id"),
+        Index("ix_academic_memories_review_status", "review_status"),
+        Index("ix_academic_memories_expires_at", "expires_at"),
+        CheckConstraint(
+            "category IN ("
+            "'STUDENT_PROFILE','COURSE','ASSIGNMENT','EPISODIC','SEMANTIC','PROCEDURAL'"
+            ")",
+            name="ck_academic_memories_category",
+        ),
+        CheckConstraint(
+            "scope IN ('USER','WORKSPACE','COURSE','ASSIGNMENT')",
+            name="ck_academic_memories_scope",
+        ),
+        CheckConstraint(
+            "source_type IN ('USER_FACT','SYSTEM_OBSERVATION','LLM_SUMMARY','SOURCE_EVIDENCE')",
+            name="ck_academic_memories_source_type",
+        ),
+        CheckConstraint(
+            "review_status IN ('PENDING','APPROVED','REJECTED','SUPERSEDED')",
+            name="ck_academic_memories_review_status",
+        ),
+        CheckConstraint(
+            "sensitivity IN ('NORMAL','SENSITIVE')",
+            name="ck_academic_memories_sensitivity",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=time_ordered_uuid
+    )
+    workspace_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    category: Mapped[str] = mapped_column(String(30), nullable=False)
+    scope: Mapped[str] = mapped_column(String(20), nullable=False, default=MemoryScope.USER.value)
+    course_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("courses.id", ondelete="SET NULL"), nullable=True
+    )
+    assignment_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("assignments.id", ondelete="SET NULL"), nullable=True
+    )
+    key: Mapped[str] = mapped_column(String(160), nullable=False)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    #: Optional machine-readable form. Never the only copy of ``value``.
+    structured_value: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    source_type: Mapped[str] = mapped_column(
+        String(30), nullable=False, default=MemorySourceType.USER_FACT.value
+    )
+    #: Document/chunk id, conversation id or run id. Required for evidence.
+    source_ref: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    sensitivity: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=MemorySensitivity.NORMAL.value
+    )
+    consent_granted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    review_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=MemoryReviewStatus.PENDING.value
+    )
+    reviewed_by_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    superseded_by_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("academic_memories.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class RetrievalQuery(Base):
+    """An audit record of one retrieval or grounded-answer request.
+
+    It stores the locators and scores that were used, not a second copy of the
+    corpus. A citation can be re-resolved against ``document_chunks`` and a
+    deletion scrubs the stored locator list, so the trace does not outlive the
+    evidence it points at.
+    """
+
+    __tablename__ = "retrieval_queries"
+    __table_args__ = (
+        Index("ix_retrieval_queries_workspace_created", "workspace_id", "created_at"),
+        Index("ix_retrieval_queries_assignment_created", "assignment_id", "created_at"),
+        Index("ix_retrieval_queries_user_id", "user_id"),
+        CheckConstraint(
+            "mode IN ('SEMANTIC','LEXICAL','HYBRID')", name="ck_retrieval_queries_mode"
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=time_ordered_uuid
+    )
+    workspace_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    assignment_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("assignments.id", ondelete="SET NULL"), nullable=True
+    )
+    course_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("courses.id", ondelete="SET NULL"), nullable=True
+    )
+    conversation_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("conversations.id", ondelete="SET NULL"), nullable=True
+    )
+    query: Mapped[str] = mapped_column(Text, nullable=False)
+    mode: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=RetrievalMode.HYBRID.value
+    )
+    filters_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    results_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    token_budget: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    used_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    answer_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    abstained: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    grounded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    external_knowledge: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    prompt_version: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

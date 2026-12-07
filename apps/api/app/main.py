@@ -27,6 +27,7 @@ from app.modules.execution.router import capabilities_router as execution_capabi
 from app.modules.execution.router import router as execution_router
 from app.modules.health import router as health_router
 from app.modules.intelligence.router import router as intelligence_router
+from app.modules.memory.router import router as memory_router
 from app.modules.notifications import router as notifications_router
 from app.modules.observability.router import router as observability_router
 from app.modules.planning.router import router as planning_router
@@ -117,6 +118,7 @@ app.include_router(execution_router)
 app.include_router(observability_router)
 app.include_router(execution_capabilities_router)
 app.include_router(documents_router)
+app.include_router(memory_router)
 app.include_router(dashboard_router)
 app.include_router(notifications_router)
 

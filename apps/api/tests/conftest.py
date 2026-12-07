@@ -22,6 +22,7 @@ from sqlalchemy.pool import NullPool, StaticPool
 
 documents_module = importlib.import_module("app.modules.documents.router")
 assignments_module = importlib.import_module("app.modules.assignments.router")
+memory_ingestion_module = importlib.import_module("app.modules.memory.ingestion")
 
 # Set by CI to run the suite against a real PostgreSQL, the dialect every
 # deployed environment uses. Locally the suite stays on in-memory SQLite.
@@ -93,6 +94,9 @@ async def client(
     storage = LocalStorage(tmp_path / "uploads")
     monkeypatch.setattr(documents_module, "get_storage", lambda: storage)
     monkeypatch.setattr(assignments_module, "get_storage", lambda: storage)
+    # Ingestion reads the saved bytes through its own imported reference, so it
+    # must be pointed at the same temporary storage the upload used.
+    monkeypatch.setattr(memory_ingestion_module, "get_storage", lambda: storage)
     reset_rate_limits()
 
     async def override_db() -> AsyncGenerator[AsyncSession, None]:

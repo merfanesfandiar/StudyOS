@@ -81,6 +81,21 @@ import type {
   MessagePage,
 } from "./conversations-types";
 import type { AssignmentInsights } from "./intelligence-types";
+import type {
+  AnswerRequest,
+  ChunkPage,
+  CitationDetail,
+  GroundedAnswer,
+  IndexStatus,
+  IngestionJob,
+  MemoryCreateInput,
+  MemoryEntry,
+  MemoryPage,
+  MemoryUpdateInput,
+  RetrievalHistoryItem,
+  RetrievalRequest,
+  RetrievalResult,
+} from "./memory-types";
 
 const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1").replace(
   /\/$/,
@@ -154,7 +169,9 @@ function json(value: unknown): RequestInit {
 }
 
 /** Build a query string, dropping empty values so URLs stay readable. */
-export function queryString(params: Record<string, string | number | undefined>): string {
+export function queryString(
+  params: Record<string, string | number | boolean | undefined>,
+): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined && value !== "" && value !== null) {
@@ -679,4 +696,63 @@ export const api = {
     request<AssignmentInsights>(
       `/intelligence/insights${queryString({ assignment_id: assignmentId })}`,
     ),
+
+  // -- Phase 12: academic memory, retrieval and citations --------------------
+  //
+  // Memory writes are explicit and reviewed; nothing here is inferred by the
+  // client. Retrieval returns real stored locations, and a citation resolves to
+  // the chunk it names or to a 404 once that chunk has been deleted.
+
+  memories: (
+    params: {
+      category?: string;
+      scope?: string;
+      assignment_id?: string;
+      course_id?: string;
+      include_expired?: boolean;
+      page?: number;
+      page_size?: number;
+    } = {},
+  ) => request<MemoryPage>(`/memory${queryString(params as Record<string, string | number | boolean | undefined>)}`),
+  memory: (id: string) => request<MemoryEntry>(`/memory/${id}`),
+  createMemory: (input: MemoryCreateInput) =>
+    request<MemoryEntry>("/memory", { method: "POST", ...json(input) }),
+  updateMemory: (id: string, input: MemoryUpdateInput) =>
+    request<MemoryEntry>(`/memory/${id}`, { method: "PATCH", ...json(input) }),
+  reviewMemory: (id: string, status: "APPROVED" | "REJECTED") =>
+    request<MemoryEntry>(`/memory/${id}/review`, { method: "POST", ...json({ status }) }),
+  deleteMemory: (id: string) => request<void>(`/memory/${id}`, { method: "DELETE" }),
+  pruneMemory: () => request<{ removed: number }>("/memory/prune", { method: "POST" }),
+
+  ingestDocument: (documentId: string, force = false) =>
+    request<IngestionJob>(`/documents/${documentId}/ingest`, {
+      method: "POST",
+      ...json({ force }),
+    }),
+  documentIngestion: (documentId: string, limit = 10) =>
+    request<IngestionJob[]>(
+      `/documents/${documentId}/ingestion${queryString({ limit })}`,
+    ),
+  documentChunks: (documentId: string, page = 1, pageSize = 50) =>
+    request<ChunkPage>(
+      `/documents/${documentId}/chunks${queryString({ page, page_size: pageSize })}`,
+    ),
+
+  retrievalSearch: (assignmentId: string, input: RetrievalRequest) =>
+    request<RetrievalResult>(`/assignments/${assignmentId}/retrieval/search`, {
+      method: "POST",
+      ...json(input),
+    }),
+  retrievalAnswer: (assignmentId: string, input: AnswerRequest) =>
+    request<GroundedAnswer>(`/assignments/${assignmentId}/retrieval/answer`, {
+      method: "POST",
+      ...json(input),
+    }),
+  retrievalHistory: (assignmentId: string, limit = 20) =>
+    request<RetrievalHistoryItem[]>(
+      `/assignments/${assignmentId}/retrieval/history${queryString({ limit })}`,
+    ),
+  citation: (chunkId: string) =>
+    request<CitationDetail>(`/retrieval/citations/${chunkId}`),
+  retrievalIndexStatus: () => request<IndexStatus>("/retrieval/index-status"),
 };

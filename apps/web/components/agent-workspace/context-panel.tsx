@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { AgentUiView } from "@/components/agent/agent-ui";
 import { VerificationPanel } from "@/components/assignment/verification-panel";
 import { IntelligencePanel } from "@/components/agent-workspace/intelligence-panel";
+import { MemoryPanel } from "@/components/agent-workspace/memory-panel";
 import { parseAgentUi } from "@/lib/agent-ui/validate";
 import { api } from "@/lib/api";
 import {
@@ -382,6 +383,8 @@ export function ContextPanel({
           <VerificationPanel assignmentId={assignmentId} />
         </div>
       </section>
+
+      <MemoryPanel t={t} assignmentId={assignmentId} />
 
       <IntelligencePanel
         t={t}

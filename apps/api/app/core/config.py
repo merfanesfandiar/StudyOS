@@ -108,6 +108,58 @@ class Settings(BaseSettings):
     analysis_cost_per_1k_tokens: float = Field(default=0.0, ge=0.0)
 
     # ------------------------------------------------------------------
+    # Phase 12: academic memory and retrieval-augmented generation.
+    #
+    # Retrieval is lexical + semantic over rows this deployment already owns.
+    # There is no external vector database: the candidate set is filtered in
+    # SQL by workspace/course/assignment and scored in process, which keeps
+    # tenant isolation in the database rather than in a second system's
+    # metadata filters. The embedding provider is replaceable, but a chunk's
+    # vectors are only ever compared with vectors from the same
+    # (provider, model, version, dimension) identity.
+    # ------------------------------------------------------------------
+    memory_enabled: bool = True
+    memory_ingestion_enabled: bool = True
+    memory_retrieval_enabled: bool = True
+    #: Hard ceiling on chunks stored for one document version. A huge deck is
+    #: truncated with a recorded reason rather than allowed to grow unbounded.
+    memory_max_chunks_per_document: int = Field(default=2_000, ge=10, le=20_000)
+    #: Target characters per chunk. Chunks break on paragraph/heading boundaries
+    #: first, so the real size varies; this is the budget the splitter aims at.
+    memory_chunk_target_chars: int = Field(default=1_200, ge=200, le=8_000)
+    memory_chunk_overlap_chars: int = Field(default=160, ge=0, le=2_000)
+    #: ``mock`` is deterministic and needs no credentials. ``openai`` calls a
+    #: compatible /embeddings endpoint.
+    memory_embedding_provider: Literal["mock", "openai"] = "mock"
+    memory_embedding_model: str = Field(default="mock-embedding-v1")
+    memory_embedding_version: str = Field(default="v1")
+    memory_embedding_dimension: int = Field(default=256, ge=8, le=3_072)
+    memory_embedding_batch_size: int = Field(default=32, ge=1, le=512)
+    memory_embedding_max_retries: int = Field(default=3, ge=0, le=10)
+    memory_embedding_api_key: str | None = None
+    memory_embedding_base_url: str = "https://api.openai.com/v1"
+    memory_embedding_timeout_seconds: float = Field(default=30.0, ge=1.0, le=600.0)
+    memory_embedding_cost_per_1k_tokens: float = Field(default=0.0, ge=0.0)
+    #: How many SQL-filtered chunks are scored for one query. Bounded so a
+    #: workspace with a large corpus cannot turn one search into a full scan.
+    memory_candidate_limit: int = Field(default=300, ge=10, le=5_000)
+    #: Token budget for evidence assembled into an answer prompt. Estimated at
+    #: four characters per token, the same approximation the agent uses.
+    memory_context_token_budget: int = Field(default=3_000, ge=128, le=32_000)
+    memory_answer_max_output_tokens: int = Field(default=1_200, ge=128, le=8_000)
+    #: Default retention for durable memory. Episodic records expire sooner.
+    memory_retention_days: int = Field(default=365, ge=1, le=3_650)
+    memory_episodic_retention_days: int = Field(default=30, ge=1, le=365)
+    #: A sensitive-category entry may only be stored with explicit consent.
+    memory_sensitive_consent_required: bool = True
+    #: Fusion weight for semantic similarity; the remainder is lexical. This is
+    #: a documented default, not a measured optimum: the evaluation harness
+    #: reports both signals separately so a deployment can justify changing it.
+    memory_hybrid_semantic_weight: float = Field(default=0.65, ge=0.0, le=1.0)
+    #: How much retrieved evidence the agent runtime may inject per step.
+    memory_agent_context_chars: int = Field(default=4_000, ge=0, le=40_000)
+
+    # ------------------------------------------------------------------
     # Phase 4: the two-model planning architecture.
     #
     # The product deliberately never names a vendor or model in the domain

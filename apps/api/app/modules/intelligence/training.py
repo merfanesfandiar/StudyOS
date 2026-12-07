@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final
 
 import numpy as np
+from numpy.typing import NDArray
 from sklearn.linear_model import (  # type: ignore[import-untyped]
     LinearRegression,
     LogisticRegression,
@@ -71,14 +72,14 @@ def _task_type(features: dict[str, float]) -> str:
     return "OTHER"
 
 
-def _matrix(rows: list[TrainingRow]) -> np.ndarray:
+def _matrix(rows: list[TrainingRow]) -> NDArray[np.float64]:
     return np.asarray(
         [[float(row.features.get(name, 0.0)) for name in FEATURE_NAMES] for row in rows],
         dtype=float,
     )
 
 
-def _labels(rows: list[TrainingRow]) -> np.ndarray:
+def _labels(rows: list[TrainingRow]) -> NDArray[np.float64]:
     return np.asarray([float(row.label) for row in rows], dtype=float)
 
 
@@ -189,14 +190,16 @@ def _train_duration(split: SplitResult, outcome: TrainOutcome) -> TrainOutcome:
     return outcome
 
 
-def _class_probabilities(model: Any, x_test: np.ndarray) -> np.ndarray:
+def _class_probabilities(
+    model: Any, x_test: NDArray[np.float64]
+) -> NDArray[np.float64]:
     probabilities = model.predict_proba(x_test)
     if probabilities.shape[1] == 1:
         return np.zeros(len(x_test)) if model.classes_[0] == 0 else np.ones(len(x_test))
     return np.asarray(probabilities[:, 1], dtype=float)
 
 
-def _brier(truth: np.ndarray, probability: np.ndarray) -> float:
+def _brier(truth: NDArray[np.float64], probability: NDArray[np.float64]) -> float:
     return float(np.mean((probability - truth) ** 2))
 
 

@@ -1315,7 +1315,9 @@ async def test_a_students_answer_reaches_the_next_step_context(
         position=task.position,
         type=task.type,
     )
-    context = await service._build_context(db_session, run, plan, assignment, task, node)
+    context = await service._build_context(
+        db_session, run, owner, plan, assignment, task, node
+    )
 
     answers = context.sections.get("student_answers", "")
     assert "Which notation should I use?" in answers

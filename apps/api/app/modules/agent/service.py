@@ -1756,7 +1756,7 @@ async def _run_step(
         },
     )
 
-    context = await _build_context(db, run, plan, assignment, task, node)
+    context = await _build_context(db, run, user, plan, assignment, task, node)
     await _append_event(
         db,
         run,
@@ -2557,6 +2557,7 @@ def _tool_cache_key(name: str | None, arguments: Mapping[str, Any]) -> str:
 async def _build_context(
     db: AsyncSession,
     run: AgentRun,
+    user: User,
     plan: AcademicWorkPlan,
     assignment: Assignment,
     task: PlanTask | None,
@@ -2632,6 +2633,54 @@ async def _build_context(
         if row.response
     ]
 
+    # Phase 12 integration. Retrieval and approved memory are optional inputs:
+    # if either is unavailable the step still runs on its plan context. This is
+    # the same seam the context builder already exposes for reference material
+    # and student guidance, so no new capability or permission is created.
+    reference_material: list[tuple[str, str]] = []
+    student_guidance: str | None = None
+    if settings.memory_retrieval_enabled and settings.memory_agent_context_chars > 0:
+        try:
+            from app.modules.memory.retrieval import RetrievalFilters, search
+            from app.modules.memory.service import memory_guidance
+
+            query_bits = [assignment.title]
+            if task is not None:
+                query_bits.extend([task.title, task.description])
+                query_bits.extend(task.acceptance_criteria)
+            else:
+                query_bits.append(node.key)
+            query_text = " ".join(bit for bit in query_bits if bit).strip()[:1_000]
+            if query_text:
+                retrieved = await search(
+                    db,
+                    filters=RetrievalFilters(
+                        workspace_id=assignment.workspace_id,
+                        course_id=assignment.course_id,
+                        assignment_id=assignment.id,
+                    ),
+                    query=query_text,
+                    limit=4,
+                    token_budget=max(64, settings.memory_agent_context_chars // 4),
+                )
+                reference_material = [
+                    (f"{chunk.filename} — {chunk.locator()}", chunk.content)
+                    for chunk in retrieved.chunks
+                ]
+            student_guidance = await memory_guidance(
+                db,
+                workspace_id=assignment.workspace_id,
+                user_id=user.id,
+                assignment_id=assignment.id,
+                course_id=assignment.course_id,
+                max_chars=max(0, settings.memory_agent_context_chars // 2),
+            )
+        except Exception as exc:  # noqa: BLE001 - retrieval must never break a run
+            logger.warning(
+                "agent_memory_retrieval_failed",
+                extra={"run_id": str(run.id), "error_type": type(exc).__name__},
+            )
+
     return assemble_context(
         run_id=run.id,
         task_key=node.key,
@@ -2644,6 +2693,8 @@ async def _build_context(
         constraints=[],
         prior_artifacts=prior_artifacts,
         student_answers=student_answers,
+        reference_material=reference_material,
+        student_guidance=student_guidance,
         assignment_title=assignment.title,
         plan_title=plan.title,
         max_chars=settings.agent_max_context_chars,

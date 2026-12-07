@@ -25,6 +25,7 @@ import io
 import re
 import zipfile
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from xml.etree import ElementTree
 
 from starlette.concurrency import run_in_threadpool
@@ -248,3 +249,410 @@ async def extract_texts(documents: Sequence[Document]) -> list[dict[str, str]]:
             }
         )
     return results
+
+
+# ---------------------------------------------------------------------------
+# Phase 12: structure-preserving extraction for the memory index.
+#
+# The flat readers above answer "what text is in this file?" for the analyzer.
+# Retrieval needs more: which page, which slide, which heading, and where the
+# text sits. These functions reuse the same readers and archive guards rather
+# than adding a second parser, so a security fix to ``_safe_open_zip`` protects
+# both paths.
+# ---------------------------------------------------------------------------
+
+#: Extensions the ingester can turn into sections without OCR.
+_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg"})
+_ARCHIVE_EXTENSIONS = frozenset({".zip"})
+_SOURCE_EXTENSIONS = frozenset(
+    {
+        ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".c", ".h", ".cpp", ".hpp",
+        ".cs", ".go", ".rs", ".rb", ".php", ".swift", ".kt", ".sql", ".html",
+        ".css", ".scss", ".json", ".yaml", ".yml", ".sh", ".toml", ".xml",
+    }
+)
+_MARKDOWN_EXTENSIONS = frozenset({".md", ".markdown"})
+_TEXT_EXTENSIONS = frozenset({".txt"})
+
+KIND_PDF = "PDF"
+KIND_DOCX = "DOCX"
+KIND_PPTX = "PPTX"
+KIND_XLSX = "XLSX"
+KIND_CSV = "CSV"
+KIND_MARKDOWN = "MARKDOWN"
+KIND_TEXT = "TEXT"
+KIND_SOURCE = "SOURCE"
+KIND_IMAGE = "IMAGE"
+KIND_ARCHIVE = "ARCHIVE"
+KIND_UNSUPPORTED = "UNSUPPORTED"
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractedSection:
+    """One structural unit with a real locator inside the document."""
+
+    ordinal: int
+    heading: str | None
+    level: int
+    page_start: int | None
+    page_end: int | None
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionResult:
+    kind: str
+    sections: tuple[ExtractedSection, ...]
+    unsupported_reason: str | None = None
+    warnings: tuple[str, ...] = ()
+    char_count: int = 0
+
+
+def classify_document(filename: str, mime_type: str) -> str:
+    """The ingestion kind of a file, from its extension.
+
+    The extension is authoritative because the client's declared MIME type is
+    not: a PDF renamed to ``.txt`` is decoded as text and produces nonsense.
+    """
+    lowered = filename.lower()
+    if lowered.endswith(".pdf"):
+        return KIND_PDF
+    if lowered.endswith(".docx"):
+        return KIND_DOCX
+    if lowered.endswith(".pptx"):
+        return KIND_PPTX
+    if lowered.endswith(".xlsx"):
+        return KIND_XLSX
+    if lowered.endswith(".csv"):
+        return KIND_CSV
+    if lowered.endswith(tuple(_MARKDOWN_EXTENSIONS)):
+        return KIND_MARKDOWN
+    if lowered.endswith(tuple(_TEXT_EXTENSIONS)):
+        return KIND_TEXT
+    if lowered.endswith(tuple(_SOURCE_EXTENSIONS)):
+        return KIND_SOURCE
+    if lowered.endswith(tuple(_IMAGE_EXTENSIONS)):
+        return KIND_IMAGE
+    if lowered.endswith(tuple(_ARCHIVE_EXTENSIONS)):
+        return KIND_ARCHIVE
+    if mime_type.startswith("text/"):
+        return KIND_TEXT
+    return KIND_UNSUPPORTED
+
+
+def _docx_sections(data: bytes) -> tuple[ExtractedSection, ...]:
+    """Paragraphs grouped under Word heading styles.
+
+    Heading detection reads ``w:pStyle``/``w:outlineLvl`` rather than guessing
+    from font size, because the style is what the document actually declares.
+    A document with no headings becomes one section, not zero.
+    """
+    with _safe_open_zip(data) as archive:
+        if "word/document.xml" not in archive.namelist():
+            return ()
+        root = ElementTree.fromstring(archive.read("word/document.xml"))
+    body = root.find(f"{_W}body")
+    paragraphs = list((body if body is not None else root).iter(f"{_W}p"))
+    blocks: list[tuple[str | None, int, str]] = []
+    for paragraph in paragraphs:
+        text = "".join(node.text or "" for node in paragraph.iter(f"{_W}t")).strip()
+        if not text:
+            continue
+        level = 0
+        style = paragraph.find(f"{_W}pPr/{_W}pStyle")
+        style_name = (style.get(f"{_W}val") if style is not None else "") or ""
+        lowered = style_name.lower()
+        if lowered.startswith("heading") or lowered in {"title", "subtitle"}:
+            digits = "".join(ch for ch in style_name if ch.isdigit())
+            level = int(digits) if digits else (1 if lowered == "title" else 2)
+        else:
+            outline = paragraph.find(f"{_W}pPr/{_W}outlineLvl")
+            if outline is not None and (outline.get(f"{_W}val") or "").isdigit():
+                level = int(outline.get(f"{_W}val") or "0") + 1
+        blocks.append((text if level else None, level, text))
+
+    sections: list[ExtractedSection] = []
+    heading: str | None = None
+    level = 0
+    buffer: list[str] = []
+
+    def flush() -> None:
+        if buffer:
+            sections.append(
+                ExtractedSection(
+                    ordinal=len(sections),
+                    heading=heading,
+                    level=level,
+                    page_start=None,
+                    page_end=None,
+                    text="\n".join(buffer).strip(),
+                )
+            )
+
+    for block_heading, block_level, text in blocks:
+        if block_heading is not None:
+            flush()
+            buffer.clear()
+            heading, level = block_heading, block_level
+        else:
+            buffer.append(text)
+    flush()
+    return tuple(section for section in sections if section.text)
+
+
+def _pptx_sections(data: bytes) -> tuple[ExtractedSection, ...]:
+    with _safe_open_zip(data) as archive:
+        names = [
+            name
+            for name in archive.namelist()
+            if name.startswith("ppt/slides/slide") and name.endswith(".xml")
+        ]
+
+        def slide_number(name: str) -> int:
+            found = re.search(r"slide(\d+)\.xml", name)
+            return int(found.group(1)) if found else 0
+
+        names.sort(key=slide_number)
+        sections: list[ExtractedSection] = []
+        for name in names:
+            root = ElementTree.fromstring(archive.read(name))
+            texts = [node.text for node in root.iter(f"{_A}t") if node.text]
+            joined = " ".join(texts).strip()
+            if joined:
+                number = slide_number(name)
+                sections.append(
+                    ExtractedSection(
+                        ordinal=len(sections),
+                        heading=f"Slide {number}",
+                        level=1,
+                        page_start=number,
+                        page_end=number,
+                        text=joined,
+                    )
+                )
+        return tuple(sections)
+
+
+def _xlsx_sections(data: bytes) -> tuple[ExtractedSection, ...]:
+    """One section per sheet, with the sheet's real name where it can be read."""
+    with _safe_open_zip(data) as archive:
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in archive.namelist():
+            root = ElementTree.fromstring(archive.read("xl/sharedStrings.xml"))
+            for item in root.iter(f"{_S}si"):
+                shared.append("".join(node.text or "" for node in item.iter(f"{_S}t")))
+        # Resolve sheet display names through the workbook relationship file.
+        names_by_target: dict[str, str] = {}
+        try:
+            workbook = ElementTree.fromstring(archive.read("xl/workbook.xml"))
+            rels = ElementTree.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+            rel_targets = {
+                rel.get("Id"): (rel.get("Target") or "").lstrip("/")
+                for rel in rels
+            }
+            for sheet in workbook.iter(f"{_S}sheet"):
+                rid = next(
+                    (value for key, value in sheet.attrib.items() if key.endswith("}id")),
+                    None,
+                )
+                target = rel_targets.get(rid or "", "")
+                if target:
+                    names_by_target[target.replace("xl/", "", 1)] = sheet.get("name") or ""
+        except (KeyError, ElementTree.ParseError):
+            names_by_target = {}
+        sheets = sorted(
+            name
+            for name in archive.namelist()
+            if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
+        )
+        sections: list[ExtractedSection] = []
+        for name in sheets:
+            root = ElementTree.fromstring(archive.read(name))
+            rows: list[str] = []
+            for row in root.iter(f"{_S}row"):
+                cells: list[str] = []
+                for cell in row.iter(f"{_S}c"):
+                    cell_type = cell.get("t")
+                    value_node = cell.find(f"{_S}v")
+                    inline = cell.find(f"{_S}is")
+                    if inline is not None:
+                        text = "".join(node.text or "" for node in inline.iter(f"{_S}t"))
+                    elif value_node is None or value_node.text is None:
+                        text = ""
+                    elif cell_type == "s":
+                        try:
+                            text = shared[int(value_node.text)]
+                        except (ValueError, IndexError):
+                            text = ""
+                    else:
+                        text = value_node.text
+                    cells.append(_cell_text(text))
+                line = ", ".join(cell for cell in cells if cell)
+                if line:
+                    rows.append(line)
+            if rows:
+                relative = name.replace("xl/", "", 1)
+                sections.append(
+                    ExtractedSection(
+                        ordinal=len(sections),
+                        heading=names_by_target.get(relative) or f"Sheet {len(sections) + 1}",
+                        level=1,
+                        page_start=None,
+                        page_end=None,
+                        text="\n".join(rows),
+                    )
+                )
+        return tuple(sections)
+
+
+def _pdf_sections(data: bytes) -> tuple[ExtractedSection, ...]:
+    from pypdf import PdfReader
+    from pypdf.errors import PdfReadError
+
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted:
+            try:
+                reader.decrypt("")
+            except Exception:  # noqa: BLE001 - any failure means "cannot read"
+                return ()
+        sections: list[ExtractedSection] = []
+        for index, page in enumerate(reader.pages, start=1):
+            text = (page.extract_text() or "").strip()
+            if text:
+                sections.append(
+                    ExtractedSection(
+                        ordinal=len(sections),
+                        heading=f"Page {index}",
+                        level=1,
+                        page_start=index,
+                        page_end=index,
+                        text=text,
+                    )
+                )
+        return tuple(sections)
+    except (PdfReadError, ValueError, OSError, KeyError, IndexError, TypeError):
+        return ()
+
+
+def _markdown_sections(data: bytes) -> tuple[ExtractedSection, ...]:
+    """Split on ATX headings, ignoring ``#`` inside fenced code blocks."""
+    text = data.decode("utf-8", errors="ignore")
+    sections: list[ExtractedSection] = []
+    heading: str | None = None
+    level = 0
+    buffer: list[str] = []
+    in_fence = False
+
+    def flush() -> None:
+        body = "\n".join(buffer).strip()
+        if body or heading:
+            sections.append(
+                ExtractedSection(
+                    ordinal=len(sections),
+                    heading=heading,
+                    level=level,
+                    page_start=None,
+                    page_end=None,
+                    text=body,
+                )
+            )
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+        match = None if in_fence else re.match(r"^(#{1,6})\s+(.*\S)\s*$", line)
+        if match:
+            flush()
+            buffer.clear()
+            level = len(match.group(1))
+            heading = match.group(2)
+        else:
+            buffer.append(line)
+    flush()
+    return tuple(section for section in sections if section.text.strip())
+
+
+def extract_sections(filename: str, mime_type: str, data: bytes) -> ExtractionResult:
+    """Parse *data* into located sections.
+
+    Returns a reason instead of inventing content when a format cannot be read:
+    a scanned PDF without OCR, an archive that would need expansion, or an
+    image. A hostile archive raises ``ValueError`` so ingestion can record a
+    failure rather than presenting a truncated document as complete.
+    """
+    kind = classify_document(filename, mime_type)
+    if kind == KIND_IMAGE:
+        return ExtractionResult(
+            kind=kind,
+            sections=(),
+            unsupported_reason=(
+                "OCR is not enabled in this deployment, so the image is stored "
+                "but no text was extracted."
+            ),
+        )
+    if kind == KIND_ARCHIVE:
+        return ExtractionResult(
+            kind=kind,
+            sections=(),
+            unsupported_reason=(
+                "Archives are stored as files but are not expanded into the "
+                "retrieval index."
+            ),
+        )
+    if kind == KIND_UNSUPPORTED:
+        return ExtractionResult(
+            kind=kind,
+            sections=(),
+            unsupported_reason="This file type has no tested text extractor.",
+        )
+
+    try:
+        if kind == KIND_PDF:
+            sections = _pdf_sections(data)
+        elif kind == KIND_DOCX:
+            sections = _docx_sections(data)
+        elif kind == KIND_PPTX:
+            sections = _pptx_sections(data)
+        elif kind == KIND_XLSX:
+            sections = _xlsx_sections(data)
+        elif kind == KIND_CSV:
+            text = _read_csv(data).strip()
+            sections = (
+                (ExtractedSection(0, filename, 1, None, None, text),) if text else ()
+            )
+        elif kind == KIND_MARKDOWN:
+            sections = _markdown_sections(data)
+        elif kind == KIND_SOURCE:
+            text = data.decode("utf-8", errors="ignore").strip()
+            sections = (
+                (ExtractedSection(0, filename, 1, None, None, text),) if text else ()
+            )
+        else:  # KIND_TEXT
+            text = _read_plain(data).strip()
+            sections = (
+                (ExtractedSection(0, filename, 1, None, None, text),) if text else ()
+            )
+    except (zipfile.BadZipFile, ElementTree.ParseError) as exc:
+        return ExtractionResult(
+            kind=kind,
+            sections=(),
+            unsupported_reason=f"The file could not be parsed as {kind}: {type(exc).__name__}.",
+        )
+
+    if not sections:
+        return ExtractionResult(
+            kind=kind,
+            sections=(),
+            unsupported_reason=(
+                "No extractable text was found. A scanned or image-only file "
+                "needs OCR, which this deployment does not run."
+            ),
+        )
+    char_count = sum(len(section.text) for section in sections)
+    return ExtractionResult(
+        kind=kind,
+        sections=sections,
+        char_count=char_count,
+    )

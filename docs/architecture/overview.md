@@ -272,6 +272,20 @@ inventing a classifier.
 See [ml-intelligence.md](ml-intelligence.md) for the feature contract, training
 gate, tenancy rules, and known limits.
 
+## Academic memory and retrieval
+
+Phase 12 adds typed academic memory and document retrieval without a vector
+database or a background worker. Memory rows carry category, scope, source
+type, sensitivity, consent, review status and retention; model-written entries
+start pending and only approved, non-sensitive entries reach model context.
+Uploaded documents are parsed with structure preserved, chunked with character
+and page locators, embedded under a tracked `(provider, model, version,
+dimension)` identity, and searched with SQL-scoped hybrid scoring. Answers cite
+resolved stored chunks or abstain; retrieved text is treated as untrusted data
+and cannot change permissions or tools.
+See [memory-rag.md](memory-rag.md) for the policy table, supported formats,
+provider contract, deletion propagation and known limits.
+
 ## Decisions
 
 Architecture decision records live next to this file:

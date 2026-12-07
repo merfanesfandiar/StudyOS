@@ -322,6 +322,13 @@ class AuditEventType(StrEnum):
     SPECIFICATION_MARKED_READY = "SPECIFICATION_MARKED_READY"
     SPECIFICATION_INVALIDATED = "SPECIFICATION_INVALIDATED"
     SPECIFICATION_VERSION_CREATED = "SPECIFICATION_VERSION_CREATED"
+    MEMORY_CREATED = "MEMORY_CREATED"
+    MEMORY_UPDATED = "MEMORY_UPDATED"
+    MEMORY_REVIEWED = "MEMORY_REVIEWED"
+    MEMORY_DELETED = "MEMORY_DELETED"
+    DOCUMENT_INGESTED = "DOCUMENT_INGESTED"
+    DOCUMENT_INGESTION_FAILED = "DOCUMENT_INGESTION_FAILED"
+    RETRIEVAL_PERFORMED = "RETRIEVAL_PERFORMED"
     # Phase 3: assignment analysis lifecycle. Recorded on the audit trail so a
     # run is observable and the assignment activity feed tells the story.
     ASSIGNMENT_ANALYSIS_REQUESTED = "ASSIGNMENT_ANALYSIS_REQUESTED"
@@ -1339,3 +1346,76 @@ class OutcomeStatus(StrEnum):
 
     RESOLVED = "RESOLVED"
     VOID = "VOID"
+
+
+class MemoryCategory(StrEnum):
+    """The six academic-memory kinds Phase 12 distinguishes.
+
+    They are separate categories rather than one opaque "memory" bucket because
+    retention, consent and review differ per kind: a student's stated preference
+    is theirs to edit, a model's summary is a draft until reviewed, and an
+    episodic note about one conversation should expire on its own.
+    """
+
+    STUDENT_PROFILE = "STUDENT_PROFILE"
+    COURSE = "COURSE"
+    ASSIGNMENT = "ASSIGNMENT"
+    EPISODIC = "EPISODIC"
+    SEMANTIC = "SEMANTIC"
+    PROCEDURAL = "PROCEDURAL"
+
+
+class MemoryScope(StrEnum):
+    """What a memory row is attached to. ``USER`` is the narrowest."""
+
+    USER = "USER"
+    WORKSPACE = "WORKSPACE"
+    COURSE = "COURSE"
+    ASSIGNMENT = "ASSIGNMENT"
+
+
+class MemorySourceType(StrEnum):
+    """Provenance. A summary is never presented as a fact the student stated."""
+
+    #: The student said it explicitly (a profile preference, an answer).
+    USER_FACT = "USER_FACT"
+    #: The system observed it deterministically (a completion, a score).
+    SYSTEM_OBSERVATION = "SYSTEM_OBSERVATION"
+    #: A model wrote it. Always reviewable and never silently authoritative.
+    LLM_SUMMARY = "LLM_SUMMARY"
+    #: It came from a stored document/chunk, with ``source_ref`` pointing there.
+    SOURCE_EVIDENCE = "SOURCE_EVIDENCE"
+
+
+class MemoryReviewStatus(StrEnum):
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    SUPERSEDED = "SUPERSEDED"
+
+
+class MemorySensitivity(StrEnum):
+    NORMAL = "NORMAL"
+    SENSITIVE = "SENSITIVE"
+
+
+class DocumentIngestionStatus(StrEnum):
+    """Lifecycle of one document-version ingestion attempt.
+
+    ``PARTIAL`` is deliberate: text can be chunked while embeddings fail, and
+    lexical retrieval still works. Reporting that honestly is better than
+    calling the document ``READY`` when half its index is missing.
+    """
+
+    PENDING = "PENDING"
+    PROCESSING = "PROCESSING"
+    READY = "READY"
+    PARTIAL = "PARTIAL"
+    UNSUPPORTED = "UNSUPPORTED"
+    FAILED = "FAILED"
+
+
+class RetrievalMode(StrEnum):
+    SEMANTIC = "SEMANTIC"
+    LEXICAL = "LEXICAL"
+    HYBRID = "HYBRID"

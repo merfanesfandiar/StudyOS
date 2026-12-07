@@ -15,6 +15,7 @@ from app.db.session import get_db
 from app.models import Document, User
 from app.models.enums import AuditEventType
 from app.modules.assignments.service import load_owned_assignment, record_specification_change
+from app.modules.memory.ingestion import purge_document_index
 from app.schemas.common import Page, PageParams, PageResponse, error_responses
 from app.schemas.documents import DocumentResponse
 from app.services.file_validation import validate_upload
@@ -171,6 +172,15 @@ async def delete_document(
     document = await get_owned_document(document_id, user, db)
     assignment = await load_owned_assignment(document.assignment_id, user.id, db)
     filename = document.filename
+    # Derived index rows and retrieval traces are removed before the document,
+    # so no citation can outlive the content it points at. The explicit purge
+    # also makes the propagation testable rather than trusting a cascade.
+    await purge_document_index(
+        db,
+        document_id=document.id,
+        workspace_id=assignment.workspace_id,
+        assignment_id=assignment.id,
+    )
     await db.delete(document)
     # Reload the graph from the database so the recomputed score reflects the
     # assignment as it looks once the delete is committed. Disassociating the
