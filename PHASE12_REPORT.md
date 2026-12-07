@@ -279,6 +279,7 @@ Local verification:
 | `tsc --noEmit` | clean |
 | `eslint .` | clean |
 | `next build` | succeeded |
+| GitHub Actions `47853994188` | success — API, API (PostgreSQL), Web, End-to-end, Container image |
 
 Files added/changed (excluding the user's existing web WIP and ignored local
 artefacts):
