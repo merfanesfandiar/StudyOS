@@ -290,7 +290,7 @@ Local verification:
 | `tsc --noEmit` | clean |
 | `eslint .` | clean |
 | `next build` | succeeded |
-| GitHub Actions `47853994188` | success — API, API (PostgreSQL), Web, End-to-end, Container image |
+| GitHub Actions `48322833523` | success — API, API (PostgreSQL), Web, End-to-end, Container image |
 
 A pre-delivery audit found and fixed four defects that the first green run did
 not expose:
@@ -334,5 +334,8 @@ Documented non-blocking gaps:
 - only the mock and OpenAI-compatible embedding providers are implemented;
 - no labelled retrieval/answer evaluation set exists yet, so no accuracy number
   is claimed.
+
+Commits: `8006d91` (Phase 12 feature), `dd3d590` (CI record), `53c891d`
+(audit fixes above, verified by the run cited in the table).
 
 READY WITH DOCUMENTED NON-BLOCKING ISSUES
