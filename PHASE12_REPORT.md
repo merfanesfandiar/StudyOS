@@ -263,9 +263,12 @@ Audit events emitted: `MEMORY_CREATED`, `MEMORY_UPDATED`, `MEMORY_REVIEWED`,
 
 Memory writes are explicit and reviewed; retrieval requests persist a bounded
 trace; ingestion requests are idempotent until the inputs change. Provider calls
-have bounded retries. Because ingestion is synchronous, there is no queue
-lease, no background retry and no fake progress state; an operator retries by
-calling ingest again, and the attempt count records it.
+have bounded retries. Ingestion is queued in the deployed stack: the job row
+carries a lease and a due time, transient storage failures back off
+exponentially, and exhausting the attempt budget writes a terminal
+`RETRY_EXHAUSTED` failure instead of a fake progress state. Inline mode keeps
+the same job code but completes it inside the request. An operator can retry a
+terminal job with `force=true`, and the attempt count records every try.
 
 ## 22. Integration with existing layers
 
@@ -354,7 +357,7 @@ Local verification:
 | `tsc --noEmit` | clean |
 | `eslint .` | clean |
 | `next build` | succeeded |
-| GitHub Actions `48322833523` | success for the original Phase 12 commit |
+| GitHub Actions `48339686060` | success — API, API (PostgreSQL), Web, End-to-end, Container image (feature commit `e0bd78c`) |
 
 A pre-delivery audit found and fixed four defects that the first green run did
 not expose:
@@ -432,6 +435,7 @@ Remaining limits, stated rather than hidden:
   retrieval and counts.
 
 Commits: `8006d91` (Phase 12 feature), `dd3d590` (CI record), `53c891d`
-(audit fixes), plus the follow-up commit for this pass.
+(audit fixes), `e0bd78c` (follow-up: OCR, archives, queue, providers,
+evaluation), plus this CI-record commit.
 
 READY WITH DOCUMENTED LIMITS
