@@ -19,17 +19,19 @@ from app.models import (
     AcademicMemory,
     ChunkEmbedding,
     DocumentChunk,
+    DocumentVersion,
     RetrievalQuery,
     Workspace,
 )
 from app.modules.memory.rag import ABSTENTION_TEXT, _evidence_prompt
 from app.modules.memory.retrieval import RetrievedChunk
-from app.modules.memory.service import memory_warnings
+from app.modules.memory.service import memory_guidance, memory_warnings
 from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests.conftest import register_user
+from tests.test_extraction import make_docx, make_pdf, make_pptx, make_xlsx
 
 MARKDOWN = """# Methods
 
@@ -192,6 +194,62 @@ async def test_model_summary_starts_pending_and_can_be_edited_and_deleted(
     assert (await client.get(f"/api/v1/memory/{entry['id']}")).status_code == 404
 
 
+@pytest.mark.asyncio
+async def test_model_guidance_contains_only_approved_non_sensitive_memory(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    assignment = await _assignment(client, email="guidance@example.com")
+    me = (await client.get("/api/v1/auth/me")).json()
+
+    approved = await client.post(
+        "/api/v1/memory",
+        json={
+            "category": "ASSIGNMENT",
+            "key": "citation_style",
+            "value": "APA 7",
+            "source_type": "USER_FACT",
+            "assignment_id": assignment["id"],
+        },
+    )
+    assert approved.status_code == 201, approved.text
+    # An omitted scope takes the category's default, not USER.
+    assert approved.json()["scope"] == "ASSIGNMENT"
+    assert approved.json()["assignment_id"] == assignment["id"]
+    sensitive = await client.post(
+        "/api/v1/memory",
+        json={
+            "category": "STUDENT_PROFILE",
+            "key": "religion",
+            "value": "Muslim",
+            "source_type": "USER_FACT",
+            "consent_granted": True,
+        },
+    )
+    assert sensitive.status_code == 201
+    pending = await client.post(
+        "/api/v1/memory",
+        json={
+            "category": "PROCEDURAL",
+            "key": "revision_habit",
+            "value": "Review notes the same evening.",
+            "source_type": "LLM_SUMMARY",
+        },
+    )
+    assert pending.status_code == 201
+
+    guidance = await memory_guidance(
+        db_session,
+        workspace_id=UUID(assignment["workspace_id"]),
+        user_id=UUID(me["id"]),
+        assignment_id=UUID(assignment["id"]),
+        course_id=UUID(assignment["course_id"]),
+    )
+    assert guidance is not None
+    assert "citation_style" in guidance
+    assert "religion" not in guidance
+    assert "revision_habit" not in guidance
+
+
 def test_memory_warnings_do_not_claim_a_summary_is_a_user_fact() -> None:
     memory = AcademicMemory(
         workspace_id=None,  # type: ignore[arg-type]
@@ -277,6 +335,73 @@ async def test_image_ingestion_is_honestly_unsupported_without_ocr(client: Async
     assert job["chunk_count"] == 0
 
 
+@pytest.mark.parametrize(
+    ("filename", "mime", "content", "marker"),
+    [
+        ("report.pdf", "application/pdf", make_pdf("Regression methods"), "Regression"),
+        (
+            "essay.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            make_docx(["Regression methods"]),
+            "Regression",
+        ),
+        (
+            "deck.pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            make_pptx(["Regression methods"]),
+            "Regression",
+        ),
+        (
+            "table.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            make_xlsx([[0]], ["Regression methods"]),
+            "Regression",
+        ),
+        ("data.csv", "text/csv", b"topic,value\nregression,0.8\n", "regression"),
+        ("notes.txt", "text/plain", b"Regression methods", "Regression"),
+        (
+            "analysis.py",
+            "text/x-python",
+            b"# Regression methods\nprint('fit')\n",
+            "Regression",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_each_claimed_format_reaches_a_retrieval_ready_state(
+    client: AsyncClient,
+    filename: str,
+    mime: str,
+    content: bytes,
+    marker: str,
+) -> None:
+    """A format is claimed only after the real ingest path reads it.
+
+    The shared readers already cover these formats for analysis; this checks the
+    Phase 12 path end to end: upload → extract sections → chunk → embed →
+    retrieval-ready chunk with a real locator.
+    """
+    assignment = await _assignment(client, email=f"format-{filename.replace('.', '-')}@example.com")
+    document = await _upload(
+        client,
+        assignment["id"],
+        filename=filename,
+        content=content,
+        mime=mime,
+    )
+    response = await client.post(f"/api/v1/documents/{document['id']}/ingest")
+    assert response.status_code == 200, response.text
+    job = response.json()
+    assert job["status"] == "READY", job
+    assert job["chunk_count"] >= 1
+    assert job["embedded_count"] == job["chunk_count"]
+
+    chunks = (await client.get(f"/api/v1/documents/{document['id']}/chunks")).json()
+    joined = "\n".join(item["content"] for item in chunks["items"])
+    assert marker in joined
+    assert all(item["embedded"] for item in chunks["items"])
+
+
 # ---------------------------------------------------------------------------
 # Retrieval, answers and citations
 # ---------------------------------------------------------------------------
@@ -318,6 +443,46 @@ async def test_hybrid_retrieval_returns_located_evidence_and_records_the_trace(
     assert history[0]["id"] == body["query_id"]
     assert history[0]["grounded"] is False
     assert history[0]["citations"][0]["chunk_id"] == top["chunk_id"]
+
+
+@pytest.mark.asyncio
+async def test_ranking_puts_the_matching_source_ahead_of_an_unrelated_one(
+    client: AsyncClient,
+) -> None:
+    """A deterministic ranking fixture, not an accuracy claim.
+
+    Two real documents are indexed in one assignment. The query's terms occur in
+    only one, so a working hybrid score must put that source first.
+    """
+    assignment = await _assignment(client, email="ranking@example.com")
+    relevant = await _upload(
+        client,
+        assignment["id"],
+        filename="methods.md",
+        content=b"# Methods\n\nWe used ordinary least squares regression on 120 samples.",
+        mime="text/markdown",
+    )
+    unrelated = await _upload(
+        client,
+        assignment["id"],
+        filename="bibliography.md",
+        content=b"# Bibliography\n\nThe reading list contains twelve books.",
+        mime="text/markdown",
+    )
+    for document in (relevant, unrelated):
+        assert (
+            await client.post(f"/api/v1/documents/{document['id']}/ingest")
+        ).status_code == 200
+
+    response = await client.post(
+        f"/api/v1/assignments/{assignment['id']}/retrieval/search",
+        json={"query": "ordinary least squares regression", "mode": "HYBRID"},
+    )
+    assert response.status_code == 200, response.text
+    results = response.json()["results"]
+    assert results
+    assert results[0]["filename"] == "methods.md"
+    assert results[0]["document_id"] == relevant["id"]
 
 
 @pytest.mark.asyncio
@@ -475,6 +640,84 @@ async def test_retrieval_is_isolated_by_workspace_at_the_sql_boundary(
     )
     assert result.chunks == []
     assert result.candidate_count == 0
+
+
+@pytest.mark.asyncio
+async def test_retrieval_and_index_status_use_only_the_current_version(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """An old source version is history, not retrievable evidence.
+
+    Version rows are kept for provenance. Only the newest version's chunks may
+    be scored or counted, otherwise a superseded source can appear in an answer
+    and the index status overstates what is actually searchable.
+    """
+    assignment = await _assignment(client, email="version@example.com")
+    document = await _upload(
+        client,
+        assignment["id"],
+        filename="study.md",
+        content=MARKDOWN.encode(),
+        mime="text/markdown",
+    )
+    assert (await client.post(f"/api/v1/documents/{document['id']}/ingest")).status_code == 200
+
+    document_id = UUID(document["id"])
+    current = await db_session.scalar(
+        select(DocumentChunk).where(DocumentChunk.document_id == document_id)
+    )
+    assert current is not None
+
+    newer = DocumentVersion(
+        document_id=document_id,
+        version=2,
+        sha256="f" * 64,
+        size=1,
+        mime_type="text/markdown",
+        storage_key="replaced",
+        extraction_version="v2",
+    )
+    db_session.add(newer)
+    await db_session.flush()
+    replacement_text = "The current version marker is quasar."
+    db_session.add(
+        DocumentChunk(
+            document_id=current.document_id,
+            document_version_id=newer.id,
+            section_id=None,
+            workspace_id=current.workspace_id,
+            course_id=current.course_id,
+            assignment_id=current.assignment_id,
+            ordinal=0,
+            content=replacement_text,
+            content_hash="e" * 64,
+            char_start=0,
+            char_end=len(replacement_text),
+            page=None,
+            token_estimate=8,
+            chunker_version=current.chunker_version,
+        )
+    )
+    await db_session.flush()
+
+    old = await client.post(
+        f"/api/v1/assignments/{assignment['id']}/retrieval/search",
+        json={"query": "ordinary least squares regression", "mode": "LEXICAL"},
+    )
+    assert old.status_code == 200
+    assert old.json()["results"] == []
+
+    new = await client.post(
+        f"/api/v1/assignments/{assignment['id']}/retrieval/search",
+        json={"query": "quasar", "mode": "LEXICAL"},
+    )
+    assert new.status_code == 200, new.text
+    body = new.json()
+    assert [hit["document_version"] for hit in body["results"]] == [2]
+
+    status = (await client.get("/api/v1/retrieval/index-status")).json()
+    assert status["chunks"] == 1
+    assert status["embedded_current"] == 0
 
 
 # ---------------------------------------------------------------------------

@@ -26,8 +26,9 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.ai.embeddings import build_embedding_provider, embedding_identity
 from app.core.config import Settings, get_settings
@@ -173,6 +174,22 @@ def _cosine(left: list[float], right: list[float]) -> float:
     return dot / (left_norm * right_norm)
 
 
+def _latest_version_ids() -> Select[tuple[UUID]]:
+    """Ids of each document's current version.
+
+    ``DocumentVersion`` keeps old sources for provenance, but those chunks are
+    history: an answer must never mix a superseded source with the current one.
+    """
+    current = aliased(DocumentVersion)
+    newest = aliased(DocumentVersion)
+    return select(current.id).where(
+        current.version
+        == select(func.max(newest.version))
+        .where(newest.document_id == current.document_id)
+        .scalar_subquery()
+    )
+
+
 async def _candidate_chunks(
     db: AsyncSession, filters: RetrievalFilters, candidate_limit: int
 ) -> list[tuple[DocumentChunk, str, int]]:
@@ -186,7 +203,10 @@ async def _candidate_chunks(
         select(DocumentChunk, Document.filename, DocumentVersion.version)
         .join(Document, Document.id == DocumentChunk.document_id)
         .join(DocumentVersion, DocumentVersion.id == DocumentChunk.document_version_id)
-        .where(DocumentChunk.workspace_id == filters.workspace_id)
+        .where(
+            DocumentChunk.workspace_id == filters.workspace_id,
+            DocumentChunk.document_version_id.in_(_latest_version_ids()),
+        )
     )
     if filters.assignment_id is not None:
         stmt = stmt.where(DocumentChunk.assignment_id == filters.assignment_id)
@@ -493,12 +513,17 @@ async def index_status(
     """Counts that make an index migration or a partial ingestion visible."""
     config = settings or get_settings()
     identity = embedding_identity(config)
+    latest_versions = _latest_version_ids()
     chunk_count = await db.scalar(
-        select(func.count(DocumentChunk.id)).where(DocumentChunk.workspace_id == workspace_id)
+        select(func.count(DocumentChunk.id)).where(
+            DocumentChunk.workspace_id == workspace_id,
+            DocumentChunk.document_version_id.in_(latest_versions),
+        )
     )
     document_count = await db.scalar(
         select(func.count(func.distinct(DocumentChunk.document_id))).where(
-            DocumentChunk.workspace_id == workspace_id
+            DocumentChunk.workspace_id == workspace_id,
+            DocumentChunk.document_version_id.in_(latest_versions),
         )
     )
     spaces = await db.execute(
@@ -509,7 +534,10 @@ async def index_status(
             func.count(ChunkEmbedding.id),
         )
         .join(DocumentChunk, DocumentChunk.id == ChunkEmbedding.chunk_id)
-        .where(DocumentChunk.workspace_id == workspace_id)
+        .where(
+            DocumentChunk.workspace_id == workspace_id,
+            DocumentChunk.document_version_id.in_(latest_versions),
+        )
         .group_by(ChunkEmbedding.model, ChunkEmbedding.model_version, ChunkEmbedding.dimension)
     )
     jobs = await db.execute(

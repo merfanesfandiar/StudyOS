@@ -183,7 +183,7 @@ export function ResourcesSection({
       <label className="btn-secondary mt-5 w-full">
         {pending === "upload" ? t("resources.uploading") : t("resources.upload")}
         <input
-          accept=".pdf,.txt,.docx,.md,.zip,.png,.jpg,.jpeg"
+          accept=".pdf,.txt,.docx,.md,.zip,.png,.jpg,.jpeg,.py,.js,.jsx,.ts,.tsx,.java,.c,.h,.cpp,.hpp,.cs,.go,.rs,.rb,.php,.swift,.kt,.sql,.html,.css,.scss,.json,.yaml,.yml,.sh,.toml,.xml"
           className="sr-only"
           data-testid="document-upload"
           disabled={pending !== null}

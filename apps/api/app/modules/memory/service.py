@@ -29,7 +29,7 @@ from app.models.enums import (
     MemorySourceType,
 )
 from app.models.identifiers import time_ordered_uuid
-from app.modules.memory.policy import validate_memory
+from app.modules.memory.policy import policy_for, validate_memory
 from app.modules.memory.schemas import MemoryCreateRequest, MemoryUpdateRequest
 from app.services.events import record_audit
 
@@ -132,7 +132,10 @@ async def create_memory(
 ) -> tuple[AcademicMemory, list[str]]:
     config = settings or get_settings()
     now = datetime.now(UTC)
-    scope = payload.scope or MemoryScope.USER
+    # The category owns its default scope. Falling back to USER here used to
+    # reject assignment/course/semantic writes that did not repeat the default
+    # the policy had already chosen for them.
+    scope = payload.scope or policy_for(payload.category).default_scope
     if scope == MemoryScope.COURSE:
         course_id = payload.course_id or course_id
     elif scope == MemoryScope.ASSIGNMENT:

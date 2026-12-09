@@ -797,7 +797,7 @@ export const en = {
 
   "resources.title": "Resources",
   "resources.download": "Download",
-  "resources.description": "Briefs, rubrics, and reference files. PDF, DOCX, MD, TXT, ZIP, and images up to 10 MB.",
+  "resources.description": "Briefs, rubrics, and reference files. PDF, DOCX, MD, TXT, CSV, PPTX, XLSX, source code, ZIP, and images up to 10 MB.",
   "resources.empty": "No documents attached yet.",
   "resources.upload": "Upload document",
   "resources.uploading": "Uploading…",
@@ -2122,7 +2122,7 @@ export const fa: Catalogue = {
 
   "resources.title": "منابع",
   "resources.download": "دانلود",
-  "resources.description": "صورت مسئله، بارم‌نامه و فایل‌های مرجع. PDF، DOCX، MD، TXT، ZIP و تصویر تا ۱۰ مگابایت.",
+  "resources.description": "صورت مسئله، بارم‌نامه و فایل‌های مرجع. PDF، DOCX، MD، TXT، CSV، PPTX، XLSX، کد منبع، ZIP و تصویر تا ۱۰ مگابایت.",
   "resources.empty": "هنوز سندی پیوست نشده است.",
   "resources.upload": "بارگذاری سند",
   "resources.uploading": "در حال بارگذاری…",

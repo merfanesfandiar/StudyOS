@@ -58,7 +58,9 @@ migration `0022_academic_memory`.
 Six categories are distinct because their retention and trust rules differ:
 `STUDENT_PROFILE`, `COURSE`, `ASSIGNMENT`, `EPISODIC`, `SEMANTIC`, `PROCEDURAL`.
 Each has a default scope and an allowed-scope set; a client cannot attach a
-profile record to a course or an episodic note to a user profile.
+profile record to a course or an episodic note to a user profile. An omitted
+scope resolves to the category's default (not to `USER`), so an assignment
+record does not accidentally become a rejected profile-scoped write.
 
 Every row is keyed by `(workspace_id, user_id)`. A shared workspace does not make
 one member's memory readable to another. Course and assignment filters are only
@@ -110,10 +112,12 @@ by an embedding outage.
 ## 9. Supported formats and OCR honesty
 
 Tested/supported extraction: PDF (`pypdf`), DOCX, PPTX, XLSX, CSV, Markdown, TXT
-and common source-code files. Images (PNG/JPG/JPEG) are reported `UNSUPPORTED`
-because no OCR engine is installed or tested; ZIP archives are reported
-`UNSUPPORTED` because they are not expanded. Archive reads are bounded before
-decompression as a zip-bomb guard.
+and common source-code files. The upload boundary accepts those same source
+extensions with a controlled MIME allow-list, so the claim is reachable through
+the product, not only through an internal reader. Images (PNG/JPG/JPEG) are
+reported `UNSUPPORTED` because no OCR engine is installed or tested; ZIP
+archives are reported `UNSUPPORTED` because they are not expanded. Archive reads
+are bounded before decompression as a zip-bomb guard.
 
 The API and UI never claim a page, section or OCR result that was not produced.
 
@@ -123,7 +127,10 @@ Sections record heading, level, page range and character range. Chunks record
 their section, ordinal, page, character span, token estimate and chunker
 version. A `DocumentVersion` records the source hash, and ingestion jobs record
 the parser/chunker/embedding identity. Re-indexing creates a new attempt and
-replaces derived rows for that version without mutating source bytes.
+replaces derived rows for that version without mutating source bytes. Old
+versions remain as provenance, but retrieval and index counts read only each
+document's current version, so a superseded source can never appear in an
+answer.
 
 ## 11. Chunking and re-embedding
 
@@ -258,7 +265,11 @@ retrieval traces for inspection. The automatic tests exercise the full pipeline:
 - fabricated citation removal, injection wrapping;
 - workspace isolation at SQL boundary;
 - deletion propagation to chunks, embeddings and traces;
-- index status identity/counts.
+- index status identity/counts;
+- every claimed ingestion format end to end;
+- current-version-only retrieval and counts;
+- a deterministic two-document ranking fixture;
+- agent guidance containing only approved, non-sensitive memory.
 
 No retrieval-accuracy, citation-accuracy or answer-quality number is claimed,
 because no labelled evaluation set exists in this repository yet. The tests
@@ -270,7 +281,7 @@ Local verification:
 
 | Gate | Result |
 | --- | --- |
-| `pytest -q` (API) | 633 passed, 1 skipped (live Docker sandbox opt-in) |
+| `pytest -q` (API) | 643 passed, 1 skipped (live Docker sandbox opt-in) |
 | `tests/test_migrations.py` | migration/schema parity green |
 | `ruff check app tests alembic` | clean |
 | `mypy app` | clean (203 files) |
@@ -280,6 +291,23 @@ Local verification:
 | `eslint .` | clean |
 | `next build` | succeeded |
 | GitHub Actions `47853994188` | success — API, API (PostgreSQL), Web, End-to-end, Container image |
+
+A pre-delivery audit found and fixed four defects that the first green run did
+not expose:
+
+1. **Default scope ignored the category.** Creating an `ASSIGNMENT`, `COURSE`
+   or `SEMANTIC` memory without repeating `scope` defaulted to `USER` and was
+   rejected by policy. It now resolves to the category's own default.
+2. **Superseded document versions were retrievable.** Old `DocumentVersion`
+   chunks were still scored and counted. Retrieval and index status now read
+   only each document's current version.
+3. **Memory panel carried state across assignments.** Switching the bound
+   assignment briefly showed the previous assignment's memories and answer. The
+   panel is now keyed by assignment.
+4. **Source-code support was unreachable.** The ingestion reader classified
+   source files but the upload boundary rejected them. The allow-list now
+   accepts the same extensions with a controlled MIME set, and each claimed
+   format has an end-to-end ingestion test.
 
 Files added/changed (excluding the user's existing web WIP and ignored local
 artefacts):

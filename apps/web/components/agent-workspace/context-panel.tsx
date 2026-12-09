@@ -384,7 +384,9 @@ export function ContextPanel({
         </div>
       </section>
 
-      <MemoryPanel t={t} assignmentId={assignmentId} />
+      {/* Keyed by assignment: switching assignments must not briefly show the
+          previous assignment's memories, answer or citations. */}
+      <MemoryPanel key={assignmentId} t={t} assignmentId={assignmentId} />
 
       <IntelligencePanel
         t={t}

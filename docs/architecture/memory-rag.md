@@ -81,7 +81,8 @@ Supported extraction:
 | XLSX | ZIP + XML | sheet names |
 | CSV | standard library | row blocks |
 | Markdown | standard library | headings, sections |
-| TXT / source code | standard library | text sections |
+| TXT | standard library | text sections |
+| Source code (`.py`, `.js`, `.ts`, `.java`, `.sql`, …) | standard library | text sections |
 | PNG/JPG/JPEG | none | **UNSUPPORTED** — no OCR engine is installed |
 | ZIP and other files | none | **UNSUPPORTED** — not expanded |
 
@@ -114,7 +115,9 @@ Re-indexing under a new model is an explicit ingestion, not an implicit mix.
 Retrieval is SQL first:
 
 1. Filter by `workspace_id`, then optional `course_id`, `assignment_id` and
-   document IDs at the database boundary.
+   document IDs at the database boundary. Only each document's **current**
+   `DocumentVersion` is scored: superseded versions are kept for provenance but
+   cannot appear in an answer or inflate the index counts.
 2. Load a bounded candidate set (`memory_candidate_limit`).
 3. Score with BM25 (lexical) and cosine similarity (semantic), each normalized
    to the candidate set.
@@ -197,10 +200,14 @@ action per document and shows the real ingestion status and chunk counts.
 ## Evaluation and known limits
 
 Tests exercise the real pipeline through the API: upload → ingest → chunk →
-embed → retrieve → answer → verify citation → delete. They assert states,
-scoping, citation resolution, abstention, injection wrapping and deletion
-propagation. No retrieval-accuracy, citation-accuracy or answer-quality number
-is claimed, because no labelled evaluation set exists in this repository yet.
+embed → retrieve → answer → verify citation → delete. Every claimed ingestion
+format is exercised end to end (PDF, DOCX, PPTX, XLSX, CSV, Markdown, TXT and
+source code), and the suite includes a deterministic two-document ranking
+fixture, current-version-only retrieval, agent-guidance filtering, citation
+resolution, abstention, injection wrapping and deletion propagation. No
+retrieval-accuracy, citation-accuracy or answer-quality number is claimed,
+because no labelled evaluation set exists in this repository yet; the ranking
+fixture is a behavioural check, not an accuracy measurement.
 
 Known limits, stated rather than hidden:
 

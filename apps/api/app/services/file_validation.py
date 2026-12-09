@@ -7,8 +7,14 @@ from app.core.errors import AppError
 
 OFFICE_MIME = "application/vnd.openxmlformats-officedocument"
 
-#: Resource types the analysis layer is expected to read. The prompt's minimum set
-#: is PDF, DOCX, TXT, MD, PPTX, CSV, XLSX and images.
+#: Resource types the analysis and ingestion layers can read. Source-code files
+#: are included because the ingestion reader classifies them; the upload
+#: boundary is the place that must agree, or the feature exists only in tests.
+SOURCE_EXTENSIONS = {
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".c", ".h", ".cpp", ".hpp",
+    ".cs", ".go", ".rs", ".rb", ".php", ".swift", ".kt", ".sql", ".html",
+    ".css", ".scss", ".json", ".yaml", ".yml", ".sh", ".toml", ".xml",
+}
 ALLOWED_EXTENSIONS = {
     ".pdf",
     ".txt",
@@ -21,6 +27,38 @@ ALLOWED_EXTENSIONS = {
     ".png",
     ".jpg",
     ".jpeg",
+    *SOURCE_EXTENSIONS,
+}
+_SOURCE_MIME_TYPES = {
+    "text/plain",
+    "text/x-python",
+    "application/x-python",
+    "text/javascript",
+    "application/javascript",
+    "text/typescript",
+    "application/typescript",
+    "text/html",
+    "text/css",
+    "application/json",
+    "application/xml",
+    "text/xml",
+    "application/yaml",
+    "text/yaml",
+    "application/x-yaml",
+    "application/toml",
+    "application/sql",
+    "application/x-sh",
+    "text/x-shellscript",
+    "text/x-java",
+    "text/x-c",
+    "text/x-c++",
+    "text/x-csharp",
+    "text/x-go",
+    "text/x-rust",
+    "text/x-ruby",
+    "text/x-php",
+    "text/x-swift",
+    "text/x-kotlin",
 }
 ALLOWED_MIME_TYPES = {
     ".pdf": {"application/pdf"},
@@ -34,9 +72,12 @@ ALLOWED_MIME_TYPES = {
     ".png": {"image/png"},
     ".jpg": {"image/jpeg"},
     ".jpeg": {"image/jpeg"},
+    **{extension: _SOURCE_MIME_TYPES for extension in SOURCE_EXTENSIONS},
 }
 
-SUPPORTED_FILE_TYPES = "PDF, TXT, DOCX, MD, CSV, PPTX, XLSX, ZIP, PNG, JPG, and JPEG"
+SUPPORTED_FILE_TYPES = (
+    "PDF, TXT, DOCX, MD, CSV, PPTX, XLSX, ZIP, PNG, JPG, JPEG, and source code"
+)
 
 
 def safe_filename(filename: str | None) -> str:
