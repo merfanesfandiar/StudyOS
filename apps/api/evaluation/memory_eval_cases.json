@@ -1,0 +1,57 @@
+{
+  "description": "Hand-authored evaluation fixtures for academic memory retrieval. Six answerable questions over three short documents, plus one out-of-corpus abstention probe. These are not a public benchmark: they exist so the retrieval and answer paths are measured against a versioned set inside this repository.",
+  "documents": [
+    {
+      "filename": "methods.md",
+      "mime": "text/markdown",
+      "text": "# Regression methods\n\nWe fit ordinary least squares regression to 120 samples with two predictors. The fitted slope for study hours was 0.8.\n"
+    },
+    {
+      "filename": "results.md",
+      "mime": "text/markdown",
+      "text": "# Results\n\nAccuracy reached 91 percent on the held-out set. The confusion matrix shows six false negatives and two false positives.\n"
+    },
+    {
+      "filename": "limitations.md",
+      "mime": "text/markdown",
+      "text": "# Limitations\n\nThe sample is drawn from one university, so the findings do not generalise to other populations. We did not measure long-term retention.\n"
+    }
+  ],
+  "cases": [
+    {
+      "query": "What slope did the regression fit for study hours?",
+      "relevant_phrases": ["fitted slope"],
+      "answer_phrase": "0.8"
+    },
+    {
+      "query": "How many samples were used in the regression?",
+      "relevant_phrases": ["120 samples"],
+      "answer_phrase": "120"
+    },
+    {
+      "query": "What accuracy was reached on the held-out set?",
+      "relevant_phrases": ["91 percent"],
+      "answer_phrase": "91"
+    },
+    {
+      "query": "How many false negatives were in the confusion matrix?",
+      "relevant_phrases": ["six false negatives"],
+      "answer_phrase": "six false negatives"
+    },
+    {
+      "query": "Do the findings generalise to other populations?",
+      "relevant_phrases": ["do not generalise"],
+      "answer_phrase": "do not generalise"
+    },
+    {
+      "query": "What did the authors not measure about retention?",
+      "relevant_phrases": ["long-term retention"],
+      "answer_phrase": "long-term retention"
+    },
+    {
+      "query": "",
+      "relevant_phrases": [],
+      "should_abstain": true
+    }
+  ]
+}

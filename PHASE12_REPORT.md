@@ -12,12 +12,15 @@ Phase 12 adds a reusable memory and retrieval layer to StudyOS:
   identity;
 - SQL-scoped hybrid retrieval and grounded answers whose citations resolve to
   stored chunks or abstain;
+- a database-backed ingestion queue with retries, plus OCR and ZIP expansion;
+- measured retrieval/answer evaluation on an authored, versioned fixture set;
 - memory/document management and citation transparency in the web workspace;
 - agent-context integration and audit/observability hooks.
 
 The implementation reuses the existing database, storage abstraction, model
-provider, audit log and agent runtime. There is no external vector database and
-no invented background worker.
+provider, audit log and agent runtime. There is no external vector database.
+Ingestion is a database-backed job queue in the deployed stack and remains
+inline for tests and simple single-process runs.
 
 ## 2. Scope and constraints
 
@@ -41,7 +44,11 @@ New backend surfaces:
   extraction used by ingestion.
 - `app/modules/memory/policy.py` — category rules, consent, retention.
 - `app/modules/memory/chunking.py` — deterministic chunking with locators.
-- `app/modules/memory/ingestion.py` — parse → chunk → embed → index, idempotent.
+- `app/modules/memory/ingestion.py` — parse → chunk → embed → index, idempotent,
+  with queue enqueue/run and retry bookkeeping.
+- `app/modules/memory/worker.py` — claim, process, lease recovery and loop.
+- `app/modules/memory/evaluation.py` — measured retrieval/answer harness.
+- `app/services/ocr.py` — optional Tesseract recognition with honest failure.
 - `app/modules/memory/retrieval.py` — scoped candidate loading, BM25 + cosine
   fusion, token budget, traces, citation resolution, index status.
 - `app/modules/memory/citations.py` — citation payloads and answer verification.
@@ -51,7 +58,9 @@ New backend surfaces:
 
 New persistence: `DocumentVersion`, `DocumentIngestionJob`, `DocumentSection`,
 `DocumentChunk`, `ChunkEmbedding`, `AcademicMemory`, `RetrievalQuery`, created by
-migration `0022_academic_memory`.
+migration `0022_academic_memory`; queue columns and archive provenance by
+`0023_ingestion_queue`. The evaluation fixtures live in
+`apps/api/evaluation/memory_eval_cases.json`.
 
 ## 4. Memory categories and ownership
 
@@ -98,26 +107,46 @@ content, passwords or tokens.
 
 ## 8. Document ingestion pipeline
 
-`POST /documents/{id}/ingest` is synchronous and explicitly triggered. The
-pipeline validates the stored bytes, classifies by filename extension, extracts
-sections, chunks, embeds, and records a real terminal state. An identical request
-is idempotent while bytes, parser, chunker and embedding identity are unchanged;
-`force=true` starts a new attempt.
+`POST /documents/{id}/ingest` is explicitly triggered. In the deployed stack
+the setting is `memory_ingestion_mode=queue`: the request validates ownership,
+records a `PENDING` job (with `requested_by_id`) and answers `202`; the worker
+started by the application lifespan claims and runs it. `inline` mode runs the
+same job code inside the request and is used by tests, so both paths share one
+implementation. An identical request is idempotent while bytes, parser, chunker
+and embedding identity are unchanged; `force=true` starts a new attempt.
+
+The job table is the queue. Claims use `FOR UPDATE SKIP LOCKED` on PostgreSQL and
+commit before slow work. A lease makes a crashed worker recoverable: an expired
+lease is claimable, and a boot sweep requeues `PROCESSING` rows with no lease.
+Retries use exponential backoff stored in `next_attempt_at`, capped at
+`memory_job_max_attempts`; exhaustion writes `FAILED` with `RETRY_EXHAUSTED`.
+Each attempt increments `attempts` and records `last_error`.
 
 States are honest: `READY`, `PARTIAL` (chunks exist but some embeddings failed),
-`UNSUPPORTED`, `FAILED`, plus `PENDING`/`PROCESSING` within the synchronous
-transition. Failures store a code and a message; successful work is not erased
-by an embedding outage.
+`UNSUPPORTED`, `FAILED`, and `PENDING`/`PROCESSING` while queued or retrying. A
+successful run can carry a non-fatal warning (OCR was used, an archive member
+was skipped) without pretending the result is complete or failed.
 
-## 9. Supported formats and OCR honesty
+## 9. Supported formats, OCR and archives
 
 Tested/supported extraction: PDF (`pypdf`), DOCX, PPTX, XLSX, CSV, Markdown, TXT
 and common source-code files. The upload boundary accepts those same source
 extensions with a controlled MIME allow-list, so the claim is reachable through
-the product, not only through an internal reader. Images (PNG/JPG/JPEG) are
-reported `UNSUPPORTED` because no OCR engine is installed or tested; ZIP
-archives are reported `UNSUPPORTED` because they are not expanded. Archive reads
-are bounded before decompression as a zip-bomb guard.
+the product, not only through an internal reader.
+
+Images (PNG/JPG/JPEG) and PDF pages with no text layer are read with Tesseract
+through `pytesseract`; scanned pages are rendered with `pypdfium2`. The engine is
+an OS package installed in the API image and in CI. When the binary or Python
+binding is absent, `ocr_image` returns no text and a specific reason; the
+pipeline reports `UNSUPPORTED` rather than claiming text it did not read.
+Recognition is bounded by a pixel ceiling, a page ceiling and a per-page
+timeout.
+
+ZIP archives are expanded in memory with member-count and expanded-size caps
+before decompression (zip-bomb guard). Nested archives are not expanded; they
+are skipped with a stored warning, as are unsupported members. A member's path
+is stored as `source_path` and appears in the citation locator, so an answer
+from `bundle.zip` names the member it came from.
 
 The API and UI never claim a page, section or OCR result that was not produced.
 
@@ -142,12 +171,17 @@ never compared with current vectors.
 ## 12. Embedding provider abstraction
 
 `EmbeddingIdentity(provider, model, version, dimension)` is stored with every
-vector. Two providers are implemented:
+vector. Four providers are implemented:
 
 - a deterministic hashed mock provider for offline tests and CI;
 - an OpenAI-compatible provider with batching, bounded retries, dimension
-  verification, timeout and optional cost tracking.
+  verification, timeout and optional cost tracking;
+- Cohere's v2 `/embed`, which is asymmetric and therefore receives
+  `search_document` during ingestion and `search_query` at retrieval;
+- a local Ollama `/api/embed` client with no API key.
 
+Tests drive the HTTP providers through `httpx.MockTransport`, asserting the
+real payloads, retry on 429/5xx, and dimension rejection without a network call.
 A provider failure degrades retrieval to lexical with a warning instead of
 failing the request.
 
@@ -172,10 +206,15 @@ added if measurements later justify it.
 
 Retrieval computes BM25 lexical scores and cosine semantic scores over the same
 SQL-scoped candidate set, normalizes each to the candidate set, and fuses them
-with a documented default semantic weight of 0.65. When embeddings are
-unavailable, lexical retrieval is used with an explicit warning. There is no
-reranker because no measurement in this repository justifies one; the weight is
-a documented starting point, not a claimed tuned result.
+with a semantic weight. When embeddings are unavailable, lexical retrieval is
+used with an explicit warning. There is no reranker because no measurement in
+this repository justifies one.
+
+The weight was swept on the authored fixture set while holding the corpus and
+queries fixed. Weights 0.0, 0.25, 0.5, 0.65 and 0.75 all produced recall@5 =
+MRR = nDCG@5 = 1.0; semantic-only (1.0) produced MRR 0.9167 and nDCG@5 0.9385.
+The default remains 0.65 because the set cannot distinguish within the tied
+range; it is a measured choice within a tie, not a claimed optimum.
 
 ## 16. Scoping and isolation
 
@@ -246,7 +285,9 @@ The agent workspace context panel shows index counts, a search/answer box with
 mode and token accounting, grounded/abstained/ungrounded state, expandable
 citations that resolve to stored content, and editable/reviewable/deletable
 memory rows with their provenance and warnings. The assignment resources panel
-shows per-document ingestion status.
+shows per-document ingestion status; in queue mode it polls the recorded job,
+says that indexing continues in the background, and surfaces OCR/archive
+warnings or the terminal failure reason.
 
 All new strings are in the English and Persian catalogues; the catalogue tests
 enforce complete coverage and matching placeholders.
@@ -259,7 +300,10 @@ retrieval traces for inspection. The automatic tests exercise the full pipeline:
 
 - memory policy, consent refusal, conflict → pending → approval, edit/delete;
 - ingestion states, idempotency, section/chunk provenance;
-- image `UNSUPPORTED` without OCR;
+- image OCR honesty with the engine absent, and real OCR where Tesseract exists;
+- scanned-PDF OCR with a real page locator;
+- ZIP expansion with member provenance, warnings and zip-bomb refusal;
+- queue claim, retry with backoff, expired-lease recovery and retry exhaustion;
 - hybrid retrieval, locators and trace history;
 - grounded answers, citation resolution, abstention;
 - fabricated citation removal, injection wrapping;
@@ -268,12 +312,32 @@ retrieval traces for inspection. The automatic tests exercise the full pipeline:
 - index status identity/counts;
 - every claimed ingestion format end to end;
 - current-version-only retrieval and counts;
-- a deterministic two-document ranking fixture;
-- agent guidance containing only approved, non-sensitive memory.
+- agent guidance containing only approved, non-sensitive memory;
+- Cohere/Ollama payloads, asymmetry, retries and dimension checks.
 
-No retrieval-accuracy, citation-accuracy or answer-quality number is claimed,
-because no labelled evaluation set exists in this repository yet. The tests
-measure behaviour, not quality.
+### Measured evaluation
+
+`app/modules/memory/evaluation.py` scores an authored fixture set
+(`apps/api/evaluation/memory_eval_cases.json`: three documents, six answerable
+questions, one empty-evidence abstention probe) through the real retrieval and
+answer paths at `k=5`, with the mock provider and mock embeddings.
+
+| Metric | Measured |
+| --- | --- |
+| recall@5 | 1.0 |
+| MRR | 1.0 |
+| nDCG@5 | 1.0 |
+| answer accuracy | 1.0 |
+| grounded rate | 1.0 |
+| citation precision | 1.0 |
+| abstention accuracy | 1.0 |
+
+These values are real for that fixture set and do not generalise: the corpus is
+tiny, the questions share their author with the retrieval code, and the mock
+provider answers extractively from the top chunk. They are a regression floor
+and a way to compare hybrid weights on identical inputs, not a benchmark of a
+hosted model or unseen student material. The weight sweep is reported in
+section 15.
 
 ## 25. Verification, files, gaps and final status
 
@@ -281,16 +345,16 @@ Local verification:
 
 | Gate | Result |
 | --- | --- |
-| `pytest -q` (API) | 643 passed, 1 skipped (live Docker sandbox opt-in) |
+| `pytest -q` (API) | 667 passed, 1 skipped (live Docker sandbox opt-in) |
 | `tests/test_migrations.py` | migration/schema parity green |
 | `ruff check app tests alembic` | clean |
-| `mypy app` | clean (203 files) |
-| Golden analysis evaluation | all fixtures passed, all planted defects detected |
+| `mypy app` | clean (206 files) |
+| Retrieval/answer evaluation | 6 answerable cases + 1 abstention probe at k=5; see section 24 |
 | `vitest run` (web) | 237 passed |
 | `tsc --noEmit` | clean |
 | `eslint .` | clean |
 | `next build` | succeeded |
-| GitHub Actions `48322833523` | success — API, API (PostgreSQL), Web, End-to-end, Container image |
+| GitHub Actions `48322833523` | success for the original Phase 12 commit |
 
 A pre-delivery audit found and fixed four defects that the first green run did
 not expose:
@@ -309,13 +373,41 @@ not expose:
    accepts the same extensions with a controlled MIME set, and each claimed
    format has an end-to-end ingestion test.
 
+### Phase 12 follow-up
+
+A second pass closed the five gaps the first report listed as non-blocking:
+
+1. **OCR.** `app/services/ocr.py` uses Tesseract through `pytesseract` and
+   renders scanned PDF pages with `pypdfium2`. Availability is checked at
+   runtime; a missing engine produces no text and a specific reason, never a
+   fabricated result. The API image and CI install `tesseract-ocr`.
+2. **Archives.** `.zip` uploads are expanded in memory with member-count and
+   expanded-size caps. Nested archives and unsupported members are skipped with
+   a stored warning; each member path is kept as `source_path` and shown in the
+   citation locator.
+3. **Background queue.** `0023_ingestion_queue` adds `warning`,
+   `requested_by_id`, `next_attempt_at`, `lease_expires_at` and a queue index.
+   `worker.py` claims due or lease-expired jobs, processes them, applies
+   exponential backoff and records `RETRY_EXHAUSTED` at the attempt limit. The
+   lifespan starts the loop only in queue mode; tests run inline.
+4. **Embedding providers.** Cohere v2 and Ollama are implemented alongside mock
+   and OpenAI-compatible providers, with `input_type` asymmetry and tests over
+   `httpx.MockTransport`.
+5. **Measurement.** The authored fixture set and harness in
+   `app/modules/memory/evaluation.py` produce the numbers in section 24 and the
+   weight sweep in section 15. The limitations of that measurement are stated
+   with it.
+
 Files added/changed (excluding the user's existing web WIP and ignored local
 artefacts):
 
 - **Added:** `apps/api/app/ai/embeddings.py`,
-  `apps/api/app/modules/memory/{policy,chunking,ingestion,retrieval,citations,rag,service,schemas,router}.py`,
+  `apps/api/app/modules/memory/{policy,chunking,ingestion,worker,evaluation,retrieval,citations,rag,service,schemas,router}.py`,
+  `apps/api/app/services/ocr.py`,
   `apps/api/alembic/versions/0022_academic_memory.py`,
-  `apps/api/tests/test_memory_rag.py`,
+  `apps/api/alembic/versions/0023_ingestion_queue.py`,
+  `apps/api/evaluation/memory_eval_cases.json`,
+  `apps/api/tests/{test_memory_rag,test_memory_evaluation,test_ocr,test_embeddings}.py`,
   `apps/web/lib/memory-types.ts`,
   `apps/web/components/agent-workspace/memory-panel.tsx`,
   `apps/web/tests/unit/memory-panel.test.tsx`,
@@ -323,19 +415,23 @@ artefacts):
 - **Changed:** config, enums, entities/models export, `main.py`, mock provider,
   extraction, documents router, agent service/context integration, test
   conftest, agent runtime test call, web API client, context panel, resources
-  section, i18n catalogue, architecture overview, and a type-only numpy
-  annotation fix in the pre-existing intelligence training module.
+  section, i18n catalogue, architecture overview, Dockerfile, Compose, CI
+  install steps, and a type-only numpy annotation fix in the pre-existing
+  intelligence training module.
 
-Documented non-blocking gaps:
+Remaining limits, stated rather than hidden:
 
-- images are not OCR'd and archives are not expanded;
-- ingestion is synchronous, with no queue or background retry worker;
-- hybrid weights are documented defaults pending measurement;
-- only the mock and OpenAI-compatible embedding providers are implemented;
-- no labelled retrieval/answer evaluation set exists yet, so no accuracy number
-  is claimed.
+- OCR defaults to English; other scripts need the matching Tesseract language
+  package in the image.
+- Nested archives are skipped, not recursively expanded.
+- Queue throughput is one loop per API process; there is no separate worker
+  deployment or dead-letter UI beyond the job row and its terminal state.
+- The evaluation fixture set is authored, small, and scored with the mock
+  provider; its 1.0 values are a regression floor, not an accuracy benchmark.
+- Superseded document versions remain as provenance but are excluded from
+  retrieval and counts.
 
 Commits: `8006d91` (Phase 12 feature), `dd3d590` (CI record), `53c891d`
-(audit fixes above, verified by the run cited in the table).
+(audit fixes), plus the follow-up commit for this pass.
 
-READY WITH DOCUMENTED NON-BLOCKING ISSUES
+READY WITH DOCUMENTED LIMITS

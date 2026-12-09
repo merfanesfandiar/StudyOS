@@ -1,22 +1,22 @@
 """Document ingestion: validate, parse, chunk, embed, and record the outcome.
 
-The pipeline is deliberately synchronous and explicitly triggered by
-``POST /documents/{id}/ingest``. There is no queue worker in this phase, so
-pretending an upload is "processing in the background" would be a lie the
-operator could not see. The job row records PENDING/PROCESSING/READY/PARTIAL/
-UNSUPPORTED/FAILED, the attempt count, the exact reason, and an idempotency key
-that makes a repeated request a no-op while the source, parser, chunker and
-embedding identity are unchanged.
+An ingestion is a job, not a request-bound side effect. ``ingest_document`` runs
+one inline when a deployment configures ``inline`` mode; ``enqueue_ingestion``
+records a PENDING job that the worker in ``app.modules.memory.worker`` claims.
+The job row is the queue: status, attempts, a lease and a next-attempt time are
+enough to retry, back off and recover a crashed worker without a second system.
 
-A failure never erases what succeeded: if chunks were written and the embedding
-provider went down, the job is PARTIAL and lexical retrieval still works. That
-is more useful and more honest than deleting the index or claiming READY.
+The pipeline is idempotent for the same bytes, parser, chunker and embedding
+identity. A failure never erases what succeeded: if chunks were written and the
+embedding provider went down, the job is PARTIAL and lexical retrieval still
+works. That is more useful and more honest than deleting the index or claiming
+READY.
 """
 
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import delete, select
@@ -41,6 +41,7 @@ from app.models import (
     DocumentVersion,
     RetrievalQuery,
     User,
+    Workspace,
 )
 from app.models.enums import AuditEventType, DocumentIngestionStatus
 from app.modules.analysis.extraction import extract_sections
@@ -48,9 +49,9 @@ from app.modules.memory.chunking import CHUNKER_VERSION, chunk_sections
 from app.services.events import record_audit
 from app.storage import get_storage
 
-#: Bumped when the structure extractor changes in a way that invalidates prior
-#: sections. Stored on the version so a mixed index is visible.
-EXTRACTION_VERSION = "structure-v1"
+#: Bumped when the extractor changes in a way that invalidates prior sections
+#: (OCR, archive expansion). Stored on the version so a mixed index is visible.
+EXTRACTION_VERSION = "structure-v2"
 
 #: Failure codes are stable strings, safe to show to an operator and to branch
 #: on. They never contain document text.
@@ -62,6 +63,19 @@ FAILURE_SECURITY = "SECURITY_REJECTED"
 FAILURE_EMBEDDING = "EMBEDDING_UNAVAILABLE"
 FAILURE_CHUNK_LIMIT = "CHUNK_LIMIT"
 FAILURE_STORAGE = "STORAGE_UNAVAILABLE"
+FAILURE_RETRY_EXHAUSTED = "RETRY_EXHAUSTED"
+FAILURE_UNEXPECTED = "UNEXPECTED_ERROR"
+
+#: Codes after which retrying the same bytes could reasonably succeed.
+RETRYABLE_CODES = frozenset({FAILURE_STORAGE})
+
+REUSABLE_STATUSES = frozenset(
+    {
+        DocumentIngestionStatus.READY.value,
+        DocumentIngestionStatus.PARTIAL.value,
+        DocumentIngestionStatus.UNSUPPORTED.value,
+    }
+)
 
 
 def _idempotency_key(
@@ -69,7 +83,7 @@ def _idempotency_key(
     sha256: str,
     settings: Settings,
 ) -> str:
-    identity = embedding_identity()
+    identity = embedding_identity(settings)
     material = "|".join(
         [
             sha256,
@@ -93,27 +107,11 @@ def _atomic_error_text(exc: BaseException) -> str:
     return (text or type(exc).__name__)[:500]
 
 
-async def ingest_document(
-    db: AsyncSession,
-    *,
-    document: Document,
-    assignment: Assignment,
-    user: User,
-    force: bool = False,
-) -> DocumentIngestionJob:
-    """Run (or return) the ingestion for one document.
-
-    Idempotent for the same bytes, parser, chunker and embedding identity. A
-    failed attempt is retried by calling again, which increments ``attempts``.
-    """
-    settings = get_settings()
-    if not settings.memory_ingestion_enabled:
-        raise AppError(
-            409, "MEMORY_INGESTION_DISABLED", "Document ingestion is disabled in this deployment."
-        )
+async def _read_source(document: Document) -> bytes:
+    """Read the stored bytes, mapping storage faults to a stable error."""
     storage = get_storage()
     try:
-        raw = await run_in_threadpool(storage.read, document.storage_key)
+        return await run_in_threadpool(storage.read, document.storage_key)
     except FileNotFoundError as exc:
         raise AppError(
             404, "DOCUMENT_CONTENT_NOT_FOUND", "The document content is unavailable."
@@ -123,18 +121,15 @@ async def ingest_document(
             503, "DOCUMENT_CONTENT_UNAVAILABLE", "The document content could not be read."
         ) from exc
 
-    if not raw:
-        return await _finish_immediately(
-            db,
-            document=document,
-            assignment=assignment,
-            user=user,
-            status=DocumentIngestionStatus.FAILED,
-            failure_code=FAILURE_EMPTY,
-            reason="The stored document is empty.",
-        )
 
-    sha256 = hashlib.sha256(raw).hexdigest()
+async def _find_or_create_job(
+    db: AsyncSession,
+    *,
+    document: Document,
+    sha256: str,
+    settings: Settings,
+    requested_by: User,
+) -> DocumentIngestionJob:
     key = _idempotency_key(sha256=sha256, settings=settings)
     job = await db.scalar(
         select(DocumentIngestionJob).where(
@@ -142,37 +137,141 @@ async def ingest_document(
             DocumentIngestionJob.idempotency_key == key,
         )
     )
-    reusable = {
-        DocumentIngestionStatus.READY.value,
-        DocumentIngestionStatus.PARTIAL.value,
-        DocumentIngestionStatus.UNSUPPORTED.value,
-    }
-    if job is not None and not force and job.status in reusable:
-        return job
-
     if job is None:
         job = DocumentIngestionJob(
             document_id=document.id,
             idempotency_key=key,
-            status=DocumentIngestionStatus.PROCESSING.value,
+            status=DocumentIngestionStatus.PENDING.value,
             attempts=0,
+            requested_by_id=requested_by.id,
         )
         db.add(job)
+    else:
+        job.requested_by_id = job.requested_by_id or requested_by.id
+    await db.flush()
+    return job
+
+
+def _begin(job: DocumentIngestionJob) -> None:
     job.status = DocumentIngestionStatus.PROCESSING.value
     job.attempts += 1
     job.started_at = datetime.now(UTC)
     job.finished_at = None
     job.failure_code = None
     job.last_error = None
-    await db.flush()
+    job.warning = None
+    job.lease_expires_at = None
 
-    identity = embedding_identity()
+
+async def ingest_document(
+    db: AsyncSession,
+    *,
+    document: Document,
+    assignment: Assignment,
+    user: User,
+    force: bool = False,
+) -> DocumentIngestionJob:
+    """Run ingestion inline for one document and return the finished job."""
+    settings = get_settings()
+    if not settings.memory_ingestion_enabled:
+        raise AppError(
+            409, "MEMORY_INGESTION_DISABLED", "Document ingestion is disabled in this deployment."
+        )
+    raw = await _read_source(document)
+    if not raw:
+        return await _finish_empty(
+            db, document=document, assignment=assignment, user=user, settings=settings
+        )
+    sha256 = hashlib.sha256(raw).hexdigest()
+    job = await _find_or_create_job(
+        db, document=document, sha256=sha256, settings=settings, requested_by=user
+    )
+    if job.status in REUSABLE_STATUSES and not force:
+        await db.commit()
+        return job
+    _begin(job)
+    await db.flush()
+    return await run_claimed_job(
+        db,
+        job=job,
+        document=document,
+        assignment=assignment,
+        user=user,
+        raw=raw,
+        settings=settings,
+    )
+
+
+async def enqueue_ingestion(
+    db: AsyncSession,
+    *,
+    document: Document,
+    assignment: Assignment,
+    user: User,
+    force: bool = False,
+) -> DocumentIngestionJob:
+    """Record a PENDING job for the worker. Idempotent while one is in flight."""
+    settings = get_settings()
+    if not settings.memory_ingestion_enabled:
+        raise AppError(
+            409, "MEMORY_INGESTION_DISABLED", "Document ingestion is disabled in this deployment."
+        )
+    raw = await _read_source(document)
+    if not raw:
+        return await _finish_empty(
+            db, document=document, assignment=assignment, user=user, settings=settings
+        )
+    sha256 = hashlib.sha256(raw).hexdigest()
+    job = await _find_or_create_job(
+        db, document=document, sha256=sha256, settings=settings, requested_by=user
+    )
+    if job.status in REUSABLE_STATUSES and not force:
+        await db.commit()
+        return job
+    # A queued job that is already pending or leased is returned as-is unless the
+    # caller explicitly asked for another run; enqueuing twice must not run twice.
+    if job.status in {
+        DocumentIngestionStatus.PENDING.value,
+        DocumentIngestionStatus.PROCESSING.value,
+    } and not force:
+        await db.commit()
+        return job
+    job.status = DocumentIngestionStatus.PENDING.value
+    job.next_attempt_at = datetime.now(UTC)
+    job.lease_expires_at = None
+    job.failure_code = None
+    job.last_error = None
+    job.warning = None
+    await db.commit()
+    await db.refresh(job)
+    return job
+
+
+async def run_claimed_job(
+    db: AsyncSession,
+    *,
+    job: DocumentIngestionJob,
+    document: Document,
+    assignment: Assignment,
+    user: User | None,
+    raw: bytes,
+    settings: Settings,
+) -> DocumentIngestionJob:
+    """Execute one claimed job, recording every terminal state.
+
+    Exceptions that are safe to retry propagate as ``AppError`` with a 5xx
+    status; the worker turns them into a backoff. Everything else is recorded as
+    a failure here so a single malformed file can never kill the worker loop.
+    """
+    identity = embedding_identity(settings)
     job.embedding_model = identity.model
     job.embedding_version = identity.version
     job.embedding_dimension = identity.dimension
 
     try:
-        extraction = extract_sections(document.filename, document.mime_type, raw)
+        extraction = extract_sections(
+            document.filename, document.mime_type, raw, settings=settings
+        )
     except ValueError as exc:
         # ``_safe_open_zip`` raises this for an archive-bomb shape. It is a
         # security refusal, not a parser bug, and is recorded as such.
@@ -204,8 +303,10 @@ async def ingest_document(
             else FAILURE_UNSUPPORTED
         )
         job.last_error = extraction.unsupported_reason
+        job.warning = _warning_text(extraction.warnings)
         return await _complete_job(db, job=job, document=document, assignment=assignment, user=user)
 
+    sha256 = hashlib.sha256(raw).hexdigest()
     latest = await db.scalar(
         select(DocumentVersion)
         .where(DocumentVersion.document_id == document.id)
@@ -251,6 +352,7 @@ async def ingest_document(
             ordinal=section.ordinal,
             heading=(section.heading or None),
             level=section.level,
+            source_path=section.source_path,
             page_start=section.page_start,
             page_end=section.page_end,
             char_start=cursor,
@@ -274,6 +376,7 @@ async def ingest_document(
         job.status = DocumentIngestionStatus.UNSUPPORTED.value
         job.failure_code = FAILURE_NO_TEXT
         job.last_error = "No chunk of useful size was produced."
+        job.warning = _warning_text(extraction.warnings)
         return await _complete_job(db, job=job, document=document, assignment=assignment, user=user)
 
     chunks: list[DocumentChunk] = []
@@ -303,6 +406,7 @@ async def ingest_document(
     job.chunk_count = len(chunks)
     job.token_estimate = sum(chunk.token_estimate for chunk in chunks)
     job.status = DocumentIngestionStatus.READY.value
+    job.warning = _warning_text(extraction.warnings)
 
     try:
         provider = build_embedding_provider(settings)
@@ -310,6 +414,7 @@ async def ingest_document(
             provider,
             [chunk.content for chunk in chunks],
             batch_size=settings.memory_embedding_batch_size,
+            input_type="document",
         )
         for chunk, vector in zip(chunks, batch.vectors, strict=True):
             db.add(
@@ -340,28 +445,39 @@ async def ingest_document(
     return await _complete_job(db, job=job, document=document, assignment=assignment, user=user)
 
 
-async def _finish_immediately(
+def _warning_text(warnings: tuple[str, ...]) -> str | None:
+    if not warnings:
+        return None
+    return "; ".join(warnings)[:500]
+
+
+async def _finish_empty(
     db: AsyncSession,
     *,
     document: Document,
     assignment: Assignment,
     user: User,
-    status: DocumentIngestionStatus,
-    failure_code: str,
-    reason: str,
+    settings: Settings,
 ) -> DocumentIngestionJob:
-    job = DocumentIngestionJob(
-        document_id=document.id,
-        idempotency_key=hashlib.sha256(f"empty:{document.id}".encode()).hexdigest()[:120],
-        status=status.value,
-        attempts=1,
-        failure_code=failure_code,
-        last_error=reason,
-        started_at=datetime.now(UTC),
-        finished_at=datetime.now(UTC),
+    key = _idempotency_key(sha256="empty", settings=settings)
+    job = await db.scalar(
+        select(DocumentIngestionJob).where(
+            DocumentIngestionJob.document_id == document.id,
+            DocumentIngestionJob.idempotency_key == key,
+        )
     )
-    db.add(job)
-    await db.flush()
+    if job is None:
+        job = DocumentIngestionJob(
+            document_id=document.id,
+            idempotency_key=key,
+            requested_by_id=user.id,
+        )
+        db.add(job)
+    job.status = DocumentIngestionStatus.FAILED.value
+    job.attempts += 1
+    job.failure_code = FAILURE_EMPTY
+    job.last_error = "The stored document is empty."
+    job.started_at = datetime.now(UTC)
     return await _complete_job(db, job=job, document=document, assignment=assignment, user=user)
 
 
@@ -371,7 +487,7 @@ async def _fail(
     job: DocumentIngestionJob,
     document: Document,
     assignment: Assignment,
-    user: User,
+    user: User | None,
     failure_code: str,
     reason: str,
 ) -> DocumentIngestionJob:
@@ -387,12 +503,14 @@ async def _complete_job(
     job: DocumentIngestionJob,
     document: Document,
     assignment: Assignment,
-    user: User,
+    user: User | None,
 ) -> DocumentIngestionJob:
     job.finished_at = datetime.now(UTC)
+    job.lease_expires_at = None
+    job.next_attempt_at = None
     await record_audit(
         db,
-        user_id=user.id,
+        user_id=user.id if user is not None else None,
         workspace_id=assignment.workspace_id,
         assignment_id=assignment.id,
         event_type=(
@@ -420,6 +538,83 @@ async def _complete_job(
     await db.commit()
     await db.refresh(job)
     return job
+
+
+async def record_retry(
+    db: AsyncSession,
+    *,
+    job: DocumentIngestionJob,
+    failure_code: str,
+    reason: str,
+    settings: Settings,
+) -> bool:
+    """Schedule another attempt, or mark the job for a final failure commit.
+
+    Returns ``True`` when the attempt budget is spent; the caller then finalises
+    the job through ``_complete_job`` so the failure is audited exactly once.
+    """
+    job.lease_expires_at = None
+    job.last_error = reason
+    if job.attempts >= settings.memory_job_max_attempts:
+        job.status = DocumentIngestionStatus.FAILED.value
+        job.failure_code = FAILURE_RETRY_EXHAUSTED
+        job.next_attempt_at = None
+        return True
+    job.status = DocumentIngestionStatus.PENDING.value
+    job.failure_code = failure_code
+    delay = min(
+        3_600.0,
+        settings.memory_job_backoff_seconds * (2 ** max(0, job.attempts - 1)),
+    )
+    job.next_attempt_at = datetime.now(UTC) + timedelta(seconds=delay)
+    await db.commit()
+    await db.refresh(job)
+    return False
+
+
+async def record_audit_failure(
+    db: AsyncSession,
+    *,
+    job: DocumentIngestionJob,
+    document_id: UUID | None,
+    assignment_id: UUID | None,
+    reason: str,
+) -> None:
+    """Audit a job whose document or assignment disappeared underneath it."""
+    await record_audit(
+        db,
+        user_id=job.requested_by_id,
+        workspace_id=None,
+        assignment_id=assignment_id,
+        event_type=AuditEventType.DOCUMENT_INGESTION_FAILED,
+        entity_type="Document",
+        entity_id=document_id,
+        metadata={
+            "status": job.status,
+            "failure_code": job.failure_code,
+            "attempts": job.attempts,
+            "reason": reason[:200],
+        },
+    )
+
+
+async def actor_for_job(
+    db: AsyncSession, *, job: DocumentIngestionJob, assignment: Assignment
+) -> User | None:
+    """The user a worker's audit event is attributed to.
+
+    A queued job runs outside a request, so the requester is stored on the job.
+    Legacy rows without one fall back to the workspace owner; if even that is
+    gone the job still runs, with no audit attribution rather than a wrong one.
+    """
+    if job.requested_by_id is not None:
+        user = await db.get(User, job.requested_by_id)
+        if user is not None:
+            return user
+    workspace = await db.get(Workspace, assignment.workspace_id)
+    if workspace is None:
+        return None
+    return await db.get(User, workspace.owner_id)
 
 
 async def purge_document_index(

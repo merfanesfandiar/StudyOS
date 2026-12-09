@@ -9,20 +9,27 @@ for it. No accuracy number is claimed.
 
 from __future__ import annotations
 
+import io
 import json
+import zipfile
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
 from app.ai.provider import LLMResponse
+from app.core.config import get_settings
+from app.core.errors import AppError
 from app.models import (
     AcademicMemory,
     ChunkEmbedding,
     DocumentChunk,
+    DocumentIngestionJob,
     DocumentVersion,
     RetrievalQuery,
     Workspace,
 )
+from app.modules.memory import ingestion as ingestion_module
+from app.modules.memory import worker as ingestion_worker
 from app.modules.memory.rag import ABSTENTION_TEXT, _evidence_prompt
 from app.modules.memory.retrieval import RetrievedChunk
 from app.modules.memory.service import memory_guidance, memory_warnings
@@ -74,6 +81,14 @@ async def _upload(
     )
     assert response.status_code == 201, response.text
     return response.json()
+
+
+def _zip(files: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +332,7 @@ async def test_markdown_ingestion_is_idempotent_and_preserves_section_provenance
 
 
 @pytest.mark.asyncio
-async def test_image_ingestion_is_honestly_unsupported_without_ocr(client: AsyncClient) -> None:
+async def test_image_ingestion_reports_a_real_reason_it_has_no_text(client: AsyncClient) -> None:
     assignment = await _assignment(client, email="ingest-image@example.com")
     document = await _upload(
         client,
@@ -331,7 +346,13 @@ async def test_image_ingestion_is_honestly_unsupported_without_ocr(client: Async
     job = response.json()
     assert job["status"] == "UNSUPPORTED"
     assert job["failure_code"] == "UNSUPPORTED_FORMAT"
-    assert "OCR" in job["last_error"]
+    # The reason is the truth for this deployment: either the bytes cannot be
+    # decoded, the engine is absent, or OCR found no text. A generic "not
+    # supported" would hide which of those the operator must fix.
+    assert any(
+        marker in job["last_error"]
+        for marker in ("decoded", "OCR", "OCR engine", "readable text")
+    )
     assert job["chunk_count"] == 0
 
 
@@ -400,6 +421,79 @@ async def test_each_claimed_format_reaches_a_retrieval_ready_state(
     joined = "\n".join(item["content"] for item in chunks["items"])
     assert marker in joined
     assert all(item["embedded"] for item in chunks["items"])
+
+
+@pytest.mark.asyncio
+async def test_archive_members_are_indexed_with_member_provenance(
+    client: AsyncClient,
+) -> None:
+    """A ZIP is read member by member, and each citation names the member.
+
+    Nested archives are refused rather than expanded recursively, and an
+    unsupported member is skipped with a warning. The warning is stored on the
+    job, so the student is never told a partial archive was complete.
+    """
+    archive = _zip(
+        {
+            "notes/methods.md": b"# Methods\n\nThe quasar regression used 120 samples.",
+            "data/table.csv": b"topic,value\nquasar,0.8\n",
+            "nested.zip": _zip({"inner.md": b"hidden quasar"}),
+            "tool.exe": b"MZ binary",
+            "__MACOSX/notes/._methods.md": b"junk",
+        }
+    )
+    assignment = await _assignment(client, email="archive@example.com")
+    document = await _upload(
+        client,
+        assignment["id"],
+        filename="bundle.zip",
+        content=archive,
+        mime="application/zip",
+    )
+    response = await client.post(f"/api/v1/documents/{document['id']}/ingest")
+    assert response.status_code == 200, response.text
+    job = response.json()
+    assert job["status"] == "READY", job
+    assert "nested archives" in (job["warning"] or "")
+    assert "tool.exe" in (job["warning"] or "")
+
+    chunks = (await client.get(f"/api/v1/documents/{document['id']}/chunks")).json()["items"]
+    assert any(chunk["source_path"] == "notes/methods.md" for chunk in chunks)
+    assert any(chunk["source_path"] == "data/table.csv" for chunk in chunks)
+    assert "quasar" in "\n".join(chunk["content"] for chunk in chunks)
+
+    results = (
+        await client.post(
+            f"/api/v1/assignments/{assignment['id']}/retrieval/search",
+            json={"query": "120 samples", "mode": "LEXICAL"},
+        )
+    ).json()["results"]
+    member_hits = [item for item in results if item["source_path"] == "notes/methods.md"]
+    assert member_hits, results
+    assert "notes/methods.md" in member_hits[0]["locator"]
+
+
+@pytest.mark.asyncio
+async def test_archive_bomb_is_recorded_as_a_security_refusal(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.modules.analysis import extraction as extraction_module
+
+    monkeypatch.setattr(extraction_module, "_MAX_ARCHIVE_BYTES", 100)
+    assignment = await _assignment(client, email="archive-bomb@example.com")
+    document = await _upload(
+        client,
+        assignment["id"],
+        filename="bomb.zip",
+        content=_zip({"notes.md": b"A" * 2_000}),
+        mime="application/zip",
+    )
+    job = (
+        await client.post(f"/api/v1/documents/{document['id']}/ingest")
+    ).json()
+    assert job["status"] == "FAILED"
+    assert job["failure_code"] == "SECURITY_REJECTED"
+    assert job["chunk_count"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -718,6 +812,190 @@ async def test_retrieval_and_index_status_use_only_the_current_version(
     status = (await client.get("/api/v1/retrieval/index-status")).json()
     assert status["chunks"] == 1
     assert status["embedded_current"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Queued ingestion: claim, retry, lease recovery
+# ---------------------------------------------------------------------------
+
+
+def _queue_settings(**overrides: object):
+    base = {
+        "memory_ingestion_mode": "queue",
+        "memory_job_backoff_seconds": 0.0,
+        "memory_job_max_attempts": 3,
+    }
+    return get_settings().model_copy(update={**base, **overrides})
+
+
+def _patch_queue_mode(monkeypatch: pytest.MonkeyPatch, settings: object) -> None:
+    from app.modules.memory import router as memory_router
+
+    monkeypatch.setattr(ingestion_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(memory_router, "get_settings", lambda: settings)
+
+
+@pytest.mark.asyncio
+async def test_queue_mode_accepts_the_job_and_the_worker_finishes_it(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _queue_settings()
+    _patch_queue_mode(monkeypatch, settings)
+    assignment = await _assignment(client, email="queue@example.com")
+    document = await _upload(
+        client,
+        assignment["id"],
+        filename="study.md",
+        content=MARKDOWN.encode(),
+        mime="text/markdown",
+    )
+    response = await client.post(f"/api/v1/documents/{document['id']}/ingest")
+    assert response.status_code == 202, response.text
+    accepted = response.json()
+    assert accepted["status"] == "PENDING"
+    assert accepted["attempts"] == 0
+
+    claimed = await ingestion_worker.claim_next_job(db_session, settings)
+    assert claimed is not None
+    assert str(claimed.id) == accepted["id"]
+    assert claimed.status == "PROCESSING"
+    assert claimed.attempts == 1
+
+    done = await ingestion_worker.process_claimed_job(db_session, claimed, settings)
+    assert done.status == "READY", done.last_error
+    assert done.chunk_count >= 1
+    assert done.embedded_count == done.chunk_count
+    assert done.finished_at is not None
+
+
+@pytest.mark.asyncio
+async def test_transient_storage_failure_backs_off_then_succeeds(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _queue_settings()
+    _patch_queue_mode(monkeypatch, settings)
+    assignment = await _assignment(client, email="queue-retry@example.com")
+    document = await _upload(
+        client,
+        assignment["id"],
+        filename="retry.md",
+        content=MARKDOWN.encode(),
+        mime="text/markdown",
+    )
+    assert (
+        await client.post(f"/api/v1/documents/{document['id']}/ingest")
+    ).status_code == 202
+
+    real_read = ingestion_module._read_source
+    calls = {"count": 0}
+
+    async def flaky(target: object) -> bytes:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise AppError(
+                503, "DOCUMENT_CONTENT_UNAVAILABLE", "The document content could not be read."
+            )
+        return await real_read(target)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ingestion_module, "_read_source", flaky)
+
+    first = await ingestion_worker.claim_next_job(db_session, settings)
+    assert first is not None
+    waiting = await ingestion_worker.process_claimed_job(db_session, first, settings)
+    assert waiting.status == "PENDING"
+    assert waiting.failure_code == "STORAGE_UNAVAILABLE"
+    assert waiting.next_attempt_at is not None
+    assert waiting.attempts == 1
+
+    second = await ingestion_worker.claim_next_job(db_session, settings)
+    assert second is not None
+    done = await ingestion_worker.process_claimed_job(db_session, second, settings)
+    assert done.status == "READY", done.last_error
+    assert done.attempts == 2
+    assert calls["count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_budget_is_exhausted_with_a_final_failure(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _queue_settings(memory_job_max_attempts=1)
+    _patch_queue_mode(monkeypatch, settings)
+    assignment = await _assignment(client, email="queue-exhausted@example.com")
+    document = await _upload(
+        client,
+        assignment["id"],
+        filename="exhausted.md",
+        content=MARKDOWN.encode(),
+        mime="text/markdown",
+    )
+    assert (
+        await client.post(f"/api/v1/documents/{document['id']}/ingest")
+    ).status_code == 202
+
+    async def unavailable(target: object) -> bytes:
+        raise AppError(
+            503, "DOCUMENT_CONTENT_UNAVAILABLE", "The document content could not be read."
+        )
+
+    monkeypatch.setattr(ingestion_module, "_read_source", unavailable)
+    claimed = await ingestion_worker.claim_next_job(db_session, settings)
+    assert claimed is not None
+    failed = await ingestion_worker.process_claimed_job(db_session, claimed, settings)
+    assert failed.status == "FAILED"
+    assert failed.failure_code == "RETRY_EXHAUSTED"
+    assert failed.finished_at is not None
+    assert failed.next_attempt_at is None
+
+
+@pytest.mark.asyncio
+async def test_expired_lease_and_interrupted_jobs_are_recovered(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _queue_settings()
+    _patch_queue_mode(monkeypatch, settings)
+    assignment = await _assignment(client, email="queue-lease@example.com")
+    document = await _upload(
+        client,
+        assignment["id"],
+        filename="lease.md",
+        content=MARKDOWN.encode(),
+        mime="text/markdown",
+    )
+    accepted = (
+        await client.post(f"/api/v1/documents/{document['id']}/ingest")
+    ).json()
+
+    job = await db_session.get(DocumentIngestionJob, UUID(accepted["id"]))
+    assert job is not None
+    # A worker died mid-job: the row is PROCESSING and its lease is in the past.
+    job.status = "PROCESSING"
+    job.lease_expires_at = datetime.now(UTC) - timedelta(minutes=1)
+    await db_session.commit()
+
+    reclaimed = await ingestion_worker.claim_next_job(db_session, settings)
+    assert reclaimed is not None
+    assert reclaimed.attempts == 1
+
+    # An older inline crash left PROCESSING with no lease at all: the claim
+    # query must not see it, and the boot sweep must requeue it.
+    reclaimed.status = "PROCESSING"
+    reclaimed.lease_expires_at = None
+    await db_session.commit()
+    assert await ingestion_worker.claim_next_job(db_session, settings) is None
+    assert await ingestion_worker.recover_interrupted_jobs(db_session) == 1
+    sweeper = await ingestion_worker.claim_next_job(db_session, settings)
+    assert sweeper is not None
+    done = await ingestion_worker.process_claimed_job(db_session, sweeper, settings)
+    assert done.status == "READY", done.last_error
 
 
 # ---------------------------------------------------------------------------

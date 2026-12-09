@@ -128,6 +128,7 @@ def citation_payload(chunk: RetrievedChunk, number: int) -> dict[str, Any]:
         "document_version": chunk.document_version,
         "page": chunk.page,
         "heading": chunk.heading,
+        "source_path": chunk.source_path,
         "ordinal": chunk.ordinal,
         "locator": chunk.locator(),
         "quote": chunk.quote,

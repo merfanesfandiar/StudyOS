@@ -10,6 +10,36 @@ import type { AssignmentSpecification, Document } from "@/lib/types";
 import { usePreferences } from "@/components/preferences-provider";
 import { Alert } from "@/components/ui";
 
+const INGESTION_POLL_MS = 1500;
+const INGESTION_POLL_ATTEMPTS = 40;
+const TERMINAL_INGESTION = new Set(["READY", "PARTIAL", "UNSUPPORTED", "FAILED"]);
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Poll a queued ingestion job without an unbounded spinner.
+ *
+ * Recursion keeps every observed job immutable, so React sees a fresh value on
+ * each update instead of a reassigned local. The attempt cap turns a stuck
+ * worker into a visible status rather than a request that never settles.
+ */
+async function pollIngestion(
+  documentId: string,
+  remaining: number,
+  onUpdate: (job: IngestionJob) => void,
+): Promise<void> {
+  if (remaining <= 0) return;
+  await sleep(INGESTION_POLL_MS);
+  const [latest] = await api.documentIngestion(documentId, 1);
+  if (!latest) return;
+  onUpdate(latest);
+  if (!TERMINAL_INGESTION.has(latest.status)) {
+    await pollIngestion(documentId, remaining - 1, onUpdate);
+  }
+}
+
 /** Uploaded evidence. StudyOS stores and serves it; it does not interpret it. */
 export function ResourcesSection({
   specification,
@@ -65,8 +95,13 @@ export function ResourcesSection({
     setFailure(null);
     setNotice("");
     try {
-      const job = await api.ingestDocument(item.id);
-      setJobs((previous) => ({ ...previous, [item.id]: job }));
+      const first = await api.ingestDocument(item.id);
+      setJobs((previous) => ({ ...previous, [item.id]: first }));
+      if (!TERMINAL_INGESTION.has(first.status)) {
+        await pollIngestion(item.id, INGESTION_POLL_ATTEMPTS, (latest) => {
+          setJobs((previous) => ({ ...previous, [item.id]: latest }));
+        });
+      }
     } catch (caught) {
       setFailure({ caught, key: "resources.indexFailed" });
     } finally {
@@ -137,6 +172,17 @@ export function ResourcesSection({
                     chunks: jobs[item.id].chunk_count,
                     embedded: jobs[item.id].embedded_count,
                   })}
+                  {(jobs[item.id].status === "PENDING" ||
+                    jobs[item.id].status === "PROCESSING") && (
+                    <span className="block text-[10px] text-[var(--color-ink-subtle)]">
+                      {t("resources.indexBackground")}
+                    </span>
+                  )}
+                  {jobs[item.id].warning && (
+                    <span className="block text-[10px] text-[var(--color-ink-muted)]">
+                      {jobs[item.id].warning}
+                    </span>
+                  )}
                   {jobs[item.id].last_error && (
                     <span className="block text-[10px] text-[var(--color-critical)]">
                       {jobs[item.id].last_error}

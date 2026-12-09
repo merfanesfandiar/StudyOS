@@ -7,6 +7,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN python -m venv /opt/venv
 
+# OCR reads images and scanned PDFs. The engine is an OS package; the Python
+# binding is in requirements.txt. English data is installed with the package;
+# add more tesseract-ocr-<lang> packages here to recognise other scripts.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tesseract-ocr \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 COPY apps/api/requirements.txt ./requirements.txt

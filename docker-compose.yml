@@ -78,6 +78,10 @@ services:
       # The browser suite creates a fresh account per scenario from one address,
       # so its E2E job turns the auth limiter off explicitly.
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      # Ingestion runs as a claimed job so an upload/ingest request never holds
+      # a worker for the length of a large deck. Set inline to disable the loop.
+      MEMORY_INGESTION_MODE: ${MEMORY_INGESTION_MODE:-queue}
+      MEMORY_WORKER_ENABLED: ${MEMORY_WORKER_ENABLED:-true}
     ports:
       - "${API_PORT:-8000}:8000"
     volumes:

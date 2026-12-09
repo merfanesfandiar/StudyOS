@@ -13,6 +13,12 @@ email-validator==2.2.0
 psycopg[binary]==3.2.3
 httpx==0.28.1
 pypdf==5.1.0
+# Structure/OCR pipeline: Pillow decodes images, pytesseract drives the
+# tesseract binary (installed in the API image), pypdfium2 renders scanned PDF
+# pages that have no text layer.
+Pillow==11.1.0
+pytesseract==0.3.13
+pypdfium2==5.15.2
 # Offline training only. Inference reads the framework-independent JSON
 # artifact, so the serving path does not import scikit-learn.
 scikit-learn==1.6.1

@@ -811,6 +811,7 @@ export const en = {
   "resources.index": "Index for retrieval",
   "resources.indexing": "Indexing…",
   "resources.indexSummary": "{chunks} chunks · {embedded} embedded",
+  "resources.indexBackground": "Indexing continues in the background; this page will update when it finishes.",
   "resources.indexFailed": "Could not index the document.",
 
   "summary.title": "Specification summary",
@@ -2136,6 +2137,7 @@ export const fa: Catalogue = {
   "resources.index": "نمایه‌سازی برای بازیابی",
   "resources.indexing": "در حال نمایه‌سازی…",
   "resources.indexSummary": "{chunks} قطعه · {embedded} تعبیه‌شده",
+  "resources.indexBackground": "نمایه‌سازی در پس‌زمینه ادامه دارد؛ این صفحه پس از پایان به‌روزرسانی می‌شود.",
   "resources.indexFailed": "نمایه‌سازی سند ممکن نشد.",
 
   "summary.title": "خلاصهٔ مشخصات",

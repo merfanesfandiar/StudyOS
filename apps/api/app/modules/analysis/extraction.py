@@ -26,11 +26,12 @@ import re
 import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import PurePath
 from xml.etree import ElementTree
 
 from starlette.concurrency import run_in_threadpool
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.logging import logger
 from app.models import Document
 from app.modules.analysis.input_builder import (
@@ -38,6 +39,7 @@ from app.modules.analysis.input_builder import (
     MAX_TOTAL_DOCUMENT_CHARS,
     document_text_kind,
 )
+from app.services.ocr import OCR_WARNING, ocr_image, ocr_pdf_pages
 from app.storage import get_storage
 
 #: OOXML namespaces, so XML parsing is namespace-aware rather than string-matched.
@@ -297,6 +299,9 @@ class ExtractedSection:
     page_start: int | None
     page_end: int | None
     text: str
+    #: The member path when this section came from an expanded archive. ``None``
+    #: for an ordinary document, so a citation can say exactly where it read.
+    source_path: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -574,32 +579,177 @@ def _markdown_sections(data: bytes) -> tuple[ExtractedSection, ...]:
     return tuple(section for section in sections if section.text.strip())
 
 
-def extract_sections(filename: str, mime_type: str, data: bytes) -> ExtractionResult:
+def _pdf_ocr_sections(
+    data: bytes, settings: Settings
+) -> tuple[tuple[ExtractedSection, ...], tuple[str, ...]]:
+    """OCR a PDF that carries no text layer (a scan or photo export)."""
+    ocr = ocr_pdf_pages(data, settings)
+    if not ocr.pages:
+        return (), ((ocr.reason,) if ocr.reason else ())
+    sections = tuple(
+        ExtractedSection(
+            ordinal=index,
+            heading=f"Page {page.page_number}",
+            level=1,
+            page_start=page.page_number,
+            page_end=page.page_number,
+            text=page.text,
+        )
+        for index, page in enumerate(ocr.pages)
+    )
+    warnings = [OCR_WARNING]
+    if ocr.reason:
+        warnings.append(ocr.reason)
+    return sections, tuple(warnings)
+
+
+def _text_sections(
+    kind: str, filename: str, data: bytes, settings: Settings
+) -> tuple[tuple[ExtractedSection, ...], tuple[str, ...]]:
+    """Sections and warnings for one non-archive file.
+
+    Shared by ordinary documents and archive members, so a member is read by
+    exactly the same parser and guards as a top-level upload.
+    """
+    if kind == KIND_PDF:
+        sections = _pdf_sections(data)
+        if sections:
+            return sections, ()
+        return _pdf_ocr_sections(data, settings)
+    if kind == KIND_DOCX:
+        return _docx_sections(data), ()
+    if kind == KIND_PPTX:
+        return _pptx_sections(data), ()
+    if kind == KIND_XLSX:
+        return _xlsx_sections(data), ()
+    if kind == KIND_CSV:
+        text = _read_csv(data).strip()
+        return ((ExtractedSection(0, filename, 1, None, None, text),) if text else ()), ()
+    if kind == KIND_MARKDOWN:
+        return _markdown_sections(data), ()
+    if kind == KIND_SOURCE:
+        text = data.decode("utf-8", errors="ignore").strip()
+        return ((ExtractedSection(0, filename, 1, None, None, text),) if text else ()), ()
+    if kind == KIND_IMAGE:
+        ocr = ocr_image(data, settings)
+        if not ocr.text:
+            return (), ((ocr.reason,) if ocr.reason else ())
+        return (
+            (ExtractedSection(0, filename, 1, None, None, ocr.text),),
+            (OCR_WARNING,),
+        )
+    # KIND_TEXT and any text/* fallback.
+    text = _read_plain(data).strip()
+    return ((ExtractedSection(0, filename, 1, None, None, text),) if text else ()), ()
+
+
+def _archive_sections(
+    data: bytes, settings: Settings
+) -> tuple[tuple[ExtractedSection, ...], tuple[str, ...]]:
+    """Expand a ZIP in memory, reading each member through the normal parser.
+
+    Nothing is written to disk, so a member path cannot escape the archive.
+    Only each document's text is retained; filenames are kept as provenance.
+    Nested archives are not expanded (a cheap recursion bomb), and a member
+    over the configured limit is skipped with a warning the student can see.
+    """
+    limit = settings.memory_archive_max_members
+    per_member = settings.memory_archive_max_member_bytes
+    sections: list[ExtractedSection] = []
+    warnings: list[str] = []
+    with _safe_open_zip(data) as archive:
+        members = []
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            name = PurePath(info.filename).as_posix()
+            base = PurePath(name).name
+            if name.startswith("__MACOSX/") or base.startswith("."):
+                continue
+            members.append((name, info))
+        if len(members) > limit:
+            warnings.append(
+                f"Only the first {limit} archive members were read; "
+                f"{len(members) - limit} were skipped."
+            )
+            members = members[:limit]
+
+        for name, info in members:
+            kind = classify_document(name, "")
+            if kind == KIND_ARCHIVE:
+                warnings.append(f"Skipped {name}: nested archives are not expanded.")
+                continue
+            if kind == KIND_UNSUPPORTED:
+                warnings.append(f"Skipped {name}: no tested text extractor.")
+                continue
+            if info.file_size > per_member:
+                warnings.append(f"Skipped {name}: larger than the per-member limit.")
+                continue
+            try:
+                with archive.open(info) as handle:
+                    raw = handle.read(per_member + 1)
+            except (zipfile.BadZipFile, RuntimeError, OSError):
+                warnings.append(f"Skipped {name}: the member could not be read.")
+                continue
+            if len(raw) > per_member:
+                warnings.append(f"Skipped {name}: larger than the per-member limit.")
+                continue
+            if not raw:
+                continue
+            try:
+                member_sections, member_warnings = _text_sections(kind, name, raw, settings)
+            except (zipfile.BadZipFile, ElementTree.ParseError, ValueError):
+                warnings.append(f"Skipped {name}: the member could not be parsed.")
+                continue
+            if not member_sections:
+                detail = member_warnings[0] if member_warnings else "no extractable text"
+                warnings.append(f"Skipped {name}: {detail}")
+                continue
+            warnings.extend(f"{name}: {warning}" for warning in member_warnings)
+            for section in member_sections:
+                sections.append(
+                    ExtractedSection(
+                        ordinal=len(sections),
+                        heading=section.heading or name,
+                        level=section.level or 1,
+                        page_start=section.page_start,
+                        page_end=section.page_end,
+                        text=section.text,
+                        source_path=name,
+                    )
+                )
+    return tuple(sections), tuple(warnings[:20])
+
+
+def extract_sections(
+    filename: str, mime_type: str, data: bytes, settings: Settings | None = None
+) -> ExtractionResult:
     """Parse *data* into located sections.
 
     Returns a reason instead of inventing content when a format cannot be read:
-    a scanned PDF without OCR, an archive that would need expansion, or an
-    image. A hostile archive raises ``ValueError`` so ingestion can record a
-    failure rather than presenting a truncated document as complete.
+    an image without an OCR engine, or an archive with no readable members. A
+    hostile archive raises ``ValueError`` so ingestion can record a failure
+    rather than presenting a truncated document as complete.
     """
+    config = settings or get_settings()
     kind = classify_document(filename, mime_type)
-    if kind == KIND_IMAGE:
-        return ExtractionResult(
-            kind=kind,
-            sections=(),
-            unsupported_reason=(
-                "OCR is not enabled in this deployment, so the image is stored "
-                "but no text was extracted."
-            ),
-        )
     if kind == KIND_ARCHIVE:
+        sections, warnings = _archive_sections(data, config)
+        if not sections:
+            return ExtractionResult(
+                kind=kind,
+                sections=(),
+                unsupported_reason=(
+                    "The archive contained no extractable text. Nested archives, "
+                    "unsupported files and images without OCR are skipped."
+                ),
+                warnings=warnings,
+            )
         return ExtractionResult(
             kind=kind,
-            sections=(),
-            unsupported_reason=(
-                "Archives are stored as files but are not expanded into the "
-                "retrieval index."
-            ),
+            sections=sections,
+            warnings=warnings,
+            char_count=sum(len(section.text) for section in sections),
         )
     if kind == KIND_UNSUPPORTED:
         return ExtractionResult(
@@ -609,31 +759,7 @@ def extract_sections(filename: str, mime_type: str, data: bytes) -> ExtractionRe
         )
 
     try:
-        if kind == KIND_PDF:
-            sections = _pdf_sections(data)
-        elif kind == KIND_DOCX:
-            sections = _docx_sections(data)
-        elif kind == KIND_PPTX:
-            sections = _pptx_sections(data)
-        elif kind == KIND_XLSX:
-            sections = _xlsx_sections(data)
-        elif kind == KIND_CSV:
-            text = _read_csv(data).strip()
-            sections = (
-                (ExtractedSection(0, filename, 1, None, None, text),) if text else ()
-            )
-        elif kind == KIND_MARKDOWN:
-            sections = _markdown_sections(data)
-        elif kind == KIND_SOURCE:
-            text = data.decode("utf-8", errors="ignore").strip()
-            sections = (
-                (ExtractedSection(0, filename, 1, None, None, text),) if text else ()
-            )
-        else:  # KIND_TEXT
-            text = _read_plain(data).strip()
-            sections = (
-                (ExtractedSection(0, filename, 1, None, None, text),) if text else ()
-            )
+        sections, warnings = _text_sections(kind, filename, data, config)
     except (zipfile.BadZipFile, ElementTree.ParseError) as exc:
         return ExtractionResult(
             kind=kind,
@@ -642,17 +768,21 @@ def extract_sections(filename: str, mime_type: str, data: bytes) -> ExtractionRe
         )
 
     if not sections:
+        reason = warnings[0] if warnings else None
         return ExtractionResult(
             kind=kind,
             sections=(),
-            unsupported_reason=(
+            unsupported_reason=reason
+            or (
                 "No extractable text was found. A scanned or image-only file "
                 "needs OCR, which this deployment does not run."
             ),
+            warnings=warnings,
         )
     char_count = sum(len(section.text) for section in sections)
     return ExtractionResult(
         kind=kind,
         sections=sections,
+        warnings=warnings,
         char_count=char_count,
     )

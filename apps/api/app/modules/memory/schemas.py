@@ -87,6 +87,8 @@ class IngestionResponse(APIModel):
     attempts: int
     failure_code: str | None
     last_error: str | None
+    #: Non-fatal note about a successful run (OCR used, archive member skipped).
+    warning: str | None = None
     section_count: int
     chunk_count: int
     embedded_count: int
@@ -96,6 +98,8 @@ class IngestionResponse(APIModel):
     embedding_dimension: int | None
     started_at: datetime | None
     finished_at: datetime | None
+    #: Set while a PENDING job waits for its next attempt.
+    next_attempt_at: datetime | None = None
     created_at: datetime
 
 
@@ -109,6 +113,7 @@ class ChunkResponse(APIModel):
     ordinal: int
     section_ordinal: int | None
     heading: str | None
+    source_path: str | None = None
     page: int | None
     char_start: int
     char_end: int
@@ -143,6 +148,7 @@ class RetrievalHit(APIModel):
     document_version: int
     page: int | None
     heading: str | None
+    source_path: str | None = None
     ordinal: int
     locator: str
     quote: str
@@ -172,6 +178,7 @@ class Citation(APIModel):
     document_version: int
     page: int | None
     heading: str | None
+    source_path: str | None = None
     locator: str
     quote: str
     score: float
@@ -201,6 +208,7 @@ class CitationDetail(APIModel):
     document_version: int
     page: int | None
     heading: str | None
+    source_path: str | None = None
     ordinal: int
     locator: str
     content: str

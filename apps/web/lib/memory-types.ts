@@ -99,6 +99,8 @@ export interface IngestionJob {
   attempts: number;
   failure_code: string | null;
   last_error: string | null;
+  /** Non-fatal note: OCR was used, or an archive member was skipped. */
+  warning?: string | null;
   section_count: number;
   chunk_count: number;
   embedded_count: number;
@@ -108,6 +110,8 @@ export interface IngestionJob {
   embedding_dimension: number | null;
   started_at: string | null;
   finished_at: string | null;
+  /** Set while a queued job waits for its next attempt. */
+  next_attempt_at?: string | null;
   created_at: string;
 }
 

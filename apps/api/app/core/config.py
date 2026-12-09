@@ -121,6 +121,28 @@ class Settings(BaseSettings):
     memory_enabled: bool = True
     memory_ingestion_enabled: bool = True
     memory_retrieval_enabled: bool = True
+    #: ``inline`` runs ingestion inside the request; ``queue`` accepts the job
+    #: and lets the worker below process it. The deployed stack sets ``queue``
+    #: (see docker-compose); the default stays inline so a bare process and the
+    #: test suite never start a background loop they did not ask for.
+    memory_ingestion_mode: Literal["inline", "queue"] = "inline"
+    memory_worker_enabled: bool = True
+    memory_worker_poll_seconds: float = Field(default=1.0, ge=0.1, le=60.0)
+    memory_worker_batch: int = Field(default=4, ge=1, le=50)
+    memory_job_max_attempts: int = Field(default=4, ge=1, le=20)
+    memory_job_backoff_seconds: float = Field(default=5.0, ge=0.0, le=600.0)
+    memory_job_lease_seconds: int = Field(default=300, ge=30, le=3_600)
+    #: OCR is opt-in by engine availability: enabling it still degrades to a
+    #: recorded ``UNSUPPORTED`` state when the binary is absent, never to a lie.
+    memory_ocr_enabled: bool = True
+    memory_ocr_language: str = Field(default="eng", max_length=64)
+    memory_ocr_max_pages: int = Field(default=40, ge=1, le=500)
+    memory_ocr_timeout_seconds: float = Field(default=45.0, ge=5.0, le=300.0)
+    memory_ocr_max_pixels: int = Field(default=40_000_000, ge=1_000_000, le=200_000_000)
+    #: Archives are expanded in process with per-member bounds; a member that
+    #: exceeds them is skipped with a visible warning, not silently dropped.
+    memory_archive_max_members: int = Field(default=200, ge=1, le=5_000)
+    memory_archive_max_member_bytes: int = Field(default=4_000_000, ge=1_000, le=64_000_000)
     #: Hard ceiling on chunks stored for one document version. A huge deck is
     #: truncated with a recorded reason rather than allowed to grow unbounded.
     memory_max_chunks_per_document: int = Field(default=2_000, ge=10, le=20_000)
@@ -129,8 +151,9 @@ class Settings(BaseSettings):
     memory_chunk_target_chars: int = Field(default=1_200, ge=200, le=8_000)
     memory_chunk_overlap_chars: int = Field(default=160, ge=0, le=2_000)
     #: ``mock`` is deterministic and needs no credentials. ``openai`` calls a
-    #: compatible /embeddings endpoint.
-    memory_embedding_provider: Literal["mock", "openai"] = "mock"
+    #: compatible /embeddings endpoint; ``cohere`` uses Cohere's v2 embed API;
+    #: ``ollama`` calls a local Ollama server.
+    memory_embedding_provider: Literal["mock", "openai", "cohere", "ollama"] = "mock"
     memory_embedding_model: str = Field(default="mock-embedding-v1")
     memory_embedding_version: str = Field(default="v1")
     memory_embedding_dimension: int = Field(default=256, ge=8, le=3_072)
@@ -138,6 +161,8 @@ class Settings(BaseSettings):
     memory_embedding_max_retries: int = Field(default=3, ge=0, le=10)
     memory_embedding_api_key: str | None = None
     memory_embedding_base_url: str = "https://api.openai.com/v1"
+    memory_embedding_cohere_base_url: str = "https://api.cohere.com/v2"
+    memory_embedding_ollama_base_url: str = "http://127.0.0.1:11434"
     memory_embedding_timeout_seconds: float = Field(default=30.0, ge=1.0, le=600.0)
     memory_embedding_cost_per_1k_tokens: float = Field(default=0.0, ge=0.0)
     #: How many SQL-filtered chunks are scored for one query. Bounded so a

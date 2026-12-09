@@ -14,6 +14,10 @@ dependencies = [
   "email-validator>=2.2,<3",
   "fastapi>=0.115,<1",
   "httpx>=0.28,<1",
+  "pypdf>=5.1,<6",
+  "Pillow>=11.1,<12",
+  "pytesseract>=0.3.13,<1",
+  "pypdfium2>=5.15,<6",
   "python-jose[cryptography]>=3.3,<4",
   "python-multipart>=0.0.20,<1",
   "pydantic-settings>=2.7,<3",
@@ -64,5 +68,5 @@ plugins = ["pydantic.mypy"]
 exclude = ["alembic/versions"]
 
 [[tool.mypy.overrides]]
-module = ["argon2.*", "jose.*"]
+module = ["argon2.*", "jose.*", "pytesseract.*", "pypdfium2.*"]
 ignore_missing_imports = true

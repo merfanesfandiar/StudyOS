@@ -73,14 +73,21 @@ class RetrievedChunk:
     score: float
     token_estimate: int
     chunker_version: str = ""
+    #: Member path when the chunk came from an expanded archive.
+    source_path: str | None = None
 
     def locator(self) -> str:
         """A human-checkable location. Never invents a page that was not stored."""
+        parts: list[str] = []
+        if self.source_path:
+            parts.append(self.source_path)
         if self.page is not None:
-            return f"page {self.page}"
-        if self.heading:
-            return f"section “{self.heading}”"
-        return f"chunk {self.ordinal + 1}"
+            parts.append(f"page {self.page}")
+        elif self.heading and self.heading != self.source_path:
+            parts.append(f"section “{self.heading}”")
+        elif not parts:
+            parts.append(f"chunk {self.ordinal + 1}")
+        return ", ".join(parts)
 
     def as_dict(self, *, include_content: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -90,6 +97,7 @@ class RetrievedChunk:
             "document_version": self.document_version,
             "page": self.page,
             "heading": self.heading,
+            "source_path": self.source_path,
             "ordinal": self.ordinal,
             "locator": self.locator(),
             "quote": self.quote,
@@ -262,13 +270,19 @@ async def search(
 
     section_ids = {chunk.section_id for chunk, _, _ in candidates if chunk.section_id}
     headings: dict[UUID, str | None] = {}
+    source_paths: dict[UUID, str | None] = {}
     if section_ids:
-        rows = await db.execute(
-            select(DocumentSection.id, DocumentSection.heading).where(
-                DocumentSection.id.in_(section_ids)
+        rows = (
+            await db.execute(
+                select(
+                    DocumentSection.id,
+                    DocumentSection.heading,
+                    DocumentSection.source_path,
+                ).where(DocumentSection.id.in_(section_ids))
             )
-        )
+        ).all()
         headings = {row[0]: row[1] for row in rows}
+        source_paths = {row[0]: row[2] for row in rows}
 
     query_tokens = _lexical_tokens(normalized_query)
     lexical_raw = _bm25(
@@ -283,7 +297,7 @@ async def search(
     if mode in {RetrievalMode.SEMANTIC, RetrievalMode.HYBRID}:
         try:
             provider = build_embedding_provider(config)
-            batch = await provider.embed([normalized_query])
+            batch = await provider.embed([normalized_query], input_type="query")
             query_vector = list(batch.vectors[0])
             vectors = await _vectors_for(
                 db, [chunk.id for chunk, _, _ in candidates], config
@@ -341,6 +355,7 @@ async def search(
                 lexical_score=(round(lexical, 6) if lexical is not None else None),
                 score=score,
                 token_estimate=chunk.token_estimate,
+                source_path=source_paths.get(chunk.section_id) if chunk.section_id else None,
             )
         )
 
@@ -382,6 +397,7 @@ async def search(
                     lexical_score=first.lexical_score,
                     score=first.score,
                     token_estimate=budget,
+                    source_path=first.source_path,
                 )
             )
             used = budget

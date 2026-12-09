@@ -2909,6 +2909,9 @@ class DocumentIngestionJob(Base):
         ),
         Index("ix_document_ingestion_jobs_document_id", "document_id"),
         Index("ix_document_ingestion_jobs_status", "status"),
+        Index(
+            "ix_document_ingestion_jobs_queue", "status", "next_attempt_at"
+        ),
         CheckConstraint(
             "status IN ('PENDING','PROCESSING','READY','PARTIAL','UNSUPPORTED','FAILED')",
             name="ck_document_ingestion_jobs_status",
@@ -2931,6 +2934,24 @@ class DocumentIngestionJob(Base):
     )
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     idempotency_key: Mapped[str] = mapped_column(String(120), nullable=False)
+    #: Non-fatal note about a successful run, e.g. that OCR was used or that an
+    #: archive member was skipped. A ``PARTIAL`` job also carries its failure
+    #: code; this field never hides a failure.
+    warning: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    #: The user who requested the attempt. A queued job runs outside the
+    #: request, so the audit event cannot rely on request state.
+    requested_by_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    #: Earliest time a PENDING job may be claimed. Backoff pushes it forward.
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    #: Set while a worker owns the job. An expired lease means the worker died
+    #: and the job may be claimed again.
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     #: Stable machine-readable reason. ``None`` on success.
     failure_code: Mapped[str | None] = mapped_column(String(60), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -2971,6 +2992,8 @@ class DocumentSection(Base):
     ordinal: Mapped[int] = mapped_column(Integer, nullable=False)
     heading: Mapped[str | None] = mapped_column(String(300), nullable=True)
     level: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: Member path when the section came from an expanded archive.
+    source_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     page_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
     page_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
     char_start: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

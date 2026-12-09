@@ -99,7 +99,13 @@ class EmbeddingProvider(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def embed(self, texts: list[str]) -> EmbeddingBatch:
+    async def embed(self, texts: list[str], *, input_type: str = "document") -> EmbeddingBatch:
+        """Embed *texts*. ``input_type`` is ``document`` or ``query``.
+
+        Asymmetric models need to know which side of the search they are
+        embedding; symmetric ones ignore it. The default keeps document
+        ingestion honest even for callers that forget to pass it.
+        """
         raise NotImplementedError
 
 
@@ -152,7 +158,7 @@ class MockEmbeddingProvider(EmbeddingProvider):
     def identity(self) -> EmbeddingIdentity:
         return EmbeddingIdentity(self.name, self.model, self.version, self.dimension)
 
-    async def embed(self, texts: list[str]) -> EmbeddingBatch:
+    async def embed(self, texts: list[str], *, input_type: str = "document") -> EmbeddingBatch:
         vectors: list[tuple[float, ...]] = []
         prompt_tokens = 0
         for text in texts:
@@ -184,6 +190,7 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         timeout_seconds: float,
         max_retries: int,
         cost_per_1k_tokens: float,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.api_key = api_key
         self.model = model
@@ -193,12 +200,14 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self.cost_per_1k_tokens = cost_per_1k_tokens
+        #: Tests inject a mock transport; production passes ``None``.
+        self.transport = transport
 
     @property
     def identity(self) -> EmbeddingIdentity:
         return EmbeddingIdentity(self.name, self.model, self.version, self.dimension)
 
-    async def embed(self, texts: list[str]) -> EmbeddingBatch:
+    async def embed(self, texts: list[str], *, input_type: str = "document") -> EmbeddingBatch:
         payload: dict[str, Any] = {"model": self.model, "input": texts}
         # ``dimensions`` is supported by the text-embedding-3 family; older
         # models reject it, so it is only sent when the deployment configured a
@@ -206,7 +215,9 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         if self.dimension:
             payload["dimensions"] = self.dimension
         last_error: Exception | None = None
-        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+        async with httpx.AsyncClient(
+            timeout=self.timeout_seconds, transport=self.transport
+        ) as client:
             for attempt in range(self.max_retries + 1):
                 try:
                     response = await client.post(
@@ -268,6 +279,204 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         )
 
 
+class CohereEmbeddingProvider(EmbeddingProvider):
+    """Cohere's v2 ``/embed`` endpoint.
+
+    Cohere's v2 API is asymmetric: the same text is embedded differently as a
+    document and as a query, so ``input_type`` is not cosmetic here. The
+    response shape differs between v1 (a bare list) and v2 (nested under
+    ``embeddings.float``); both are accepted and validated against the
+    configured dimension.
+    """
+
+    name = "cohere"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str,
+        version: str,
+        dimension: int,
+        base_url: str,
+        timeout_seconds: float,
+        max_retries: int,
+        cost_per_1k_tokens: float,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model
+        self.version = version
+        self.dimension = dimension
+        self.base_url = base_url.rstrip("/")
+        self.timeout_seconds = timeout_seconds
+        self.max_retries = max_retries
+        self.cost_per_1k_tokens = cost_per_1k_tokens
+        self.transport = transport
+
+    @property
+    def identity(self) -> EmbeddingIdentity:
+        return EmbeddingIdentity(self.name, self.model, self.version, self.dimension)
+
+    async def embed(self, texts: list[str], *, input_type: str = "document") -> EmbeddingBatch:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "texts": texts,
+            "input_type": "search_query" if input_type == "query" else "search_document",
+            "embedding_types": ["float"],
+        }
+        last_error: Exception | None = None
+        async with httpx.AsyncClient(
+            timeout=self.timeout_seconds, transport=self.transport
+        ) as client:
+            for attempt in range(self.max_retries + 1):
+                try:
+                    response = await client.post(
+                        f"{self.base_url}/embed",
+                        headers={"Authorization": f"Bearer {self.api_key}"},
+                        json=payload,
+                    )
+                    if response.status_code >= 500 or response.status_code == 429:
+                        raise EmbeddingUnavailableError(
+                            "The embedding provider is temporarily unavailable.",
+                            {"status": response.status_code},
+                        )
+                    if response.status_code >= 400:
+                        raise EmbeddingError(
+                            "The embedding provider rejected the request.",
+                            {"status": response.status_code, "body": response.text[:300]},
+                        )
+                    data = response.json()
+                    embeddings = data.get("embeddings")
+                    if isinstance(embeddings, dict):
+                        embeddings = embeddings.get("float")
+                    rows = embeddings or []
+                    vectors: list[tuple[float, ...]] = []
+                    for row in rows:
+                        if len(row) != self.dimension:
+                            raise EmbeddingDimensionError(
+                                "The provider returned a vector of the wrong size.",
+                                {"expected": self.dimension, "received": len(row)},
+                            )
+                        vectors.append(_normalize([float(value) for value in row]))
+                    if len(vectors) != len(texts):
+                        raise EmbeddingError(
+                            "The provider returned the wrong number of vectors.",
+                            {"expected": len(texts), "received": len(vectors)},
+                        )
+                    usage = (data.get("meta") or {}).get("billed_units") or {}
+                    prompt_tokens = int(usage.get("input_tokens") or 0)
+                    cost = (
+                        round(prompt_tokens / 1000 * self.cost_per_1k_tokens, 6)
+                        if self.cost_per_1k_tokens
+                        else None
+                    )
+                    return EmbeddingBatch(
+                        vectors=tuple(vectors),
+                        model=self.model,
+                        prompt_tokens=prompt_tokens,
+                        estimated_cost=cost,
+                    )
+                except EmbeddingError as exc:
+                    last_error = exc
+                    if exc.code != "EMBEDDING_UNAVAILABLE":
+                        raise
+                except (httpx.HTTPError, ValueError, TypeError) as exc:
+                    last_error = exc
+                if attempt < self.max_retries:
+                    await asyncio.sleep(min(2.0, 0.25 * (2**attempt)))
+        raise EmbeddingUnavailableError(
+            "The embedding provider could not be reached.",
+            {"reason": type(last_error).__name__ if last_error else "unknown"},
+        )
+
+
+class OllamaEmbeddingProvider(EmbeddingProvider):
+    """A local Ollama server's ``/api/embed`` endpoint.
+
+    Useful where document text must not leave the deployment and no hosted
+    embedding budget exists. No API key is required, and the dimension must
+    still match the configured identity exactly.
+    """
+
+    name = "ollama"
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        version: str,
+        dimension: int,
+        base_url: str,
+        timeout_seconds: float,
+        max_retries: int,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.model = model
+        self.version = version
+        self.dimension = dimension
+        self.base_url = base_url.rstrip("/")
+        self.timeout_seconds = timeout_seconds
+        self.max_retries = max_retries
+        self.transport = transport
+
+    @property
+    def identity(self) -> EmbeddingIdentity:
+        return EmbeddingIdentity(self.name, self.model, self.version, self.dimension)
+
+    async def embed(self, texts: list[str], *, input_type: str = "document") -> EmbeddingBatch:
+        payload: dict[str, Any] = {"model": self.model, "input": texts}
+        last_error: Exception | None = None
+        async with httpx.AsyncClient(
+            timeout=self.timeout_seconds, transport=self.transport
+        ) as client:
+            for attempt in range(self.max_retries + 1):
+                try:
+                    response = await client.post(f"{self.base_url}/api/embed", json=payload)
+                    if response.status_code >= 500 or response.status_code == 429:
+                        raise EmbeddingUnavailableError(
+                            "The embedding provider is temporarily unavailable.",
+                            {"status": response.status_code},
+                        )
+                    if response.status_code >= 400:
+                        raise EmbeddingError(
+                            "The embedding provider rejected the request.",
+                            {"status": response.status_code, "body": response.text[:300]},
+                        )
+                    data = response.json()
+                    rows = data.get("embeddings") or []
+                    vectors: list[tuple[float, ...]] = []
+                    for row in rows:
+                        if len(row) != self.dimension:
+                            raise EmbeddingDimensionError(
+                                "The provider returned a vector of the wrong size.",
+                                {"expected": self.dimension, "received": len(row)},
+                            )
+                        vectors.append(_normalize([float(value) for value in row]))
+                    if len(vectors) != len(texts):
+                        raise EmbeddingError(
+                            "The provider returned the wrong number of vectors.",
+                            {"expected": len(texts), "received": len(vectors)},
+                        )
+                    return EmbeddingBatch(
+                        vectors=tuple(vectors),
+                        model=self.model,
+                        prompt_tokens=int(data.get("prompt_eval_count") or 0),
+                    )
+                except EmbeddingError as exc:
+                    last_error = exc
+                    if exc.code != "EMBEDDING_UNAVAILABLE":
+                        raise
+                except (httpx.HTTPError, ValueError, TypeError) as exc:
+                    last_error = exc
+                if attempt < self.max_retries:
+                    await asyncio.sleep(min(2.0, 0.25 * (2**attempt)))
+        raise EmbeddingUnavailableError(
+            "The embedding provider could not be reached.",
+            {"reason": type(last_error).__name__ if last_error else "unknown"},
+        )
+
+
 def embedding_identity(settings: Settings | None = None) -> EmbeddingIdentity:
     config = settings or get_settings()
     return EmbeddingIdentity(
@@ -303,6 +512,32 @@ def build_embedding_provider(settings: Settings | None = None) -> EmbeddingProvi
             max_retries=config.memory_embedding_max_retries,
             cost_per_1k_tokens=config.memory_embedding_cost_per_1k_tokens,
         )
+    if config.memory_embedding_provider == "cohere":
+        key = config.memory_embedding_api_key or config.llm_api_key
+        if not key:
+            raise EmbeddingUnavailableError(
+                "The cohere embedding provider is selected but no API key is set.",
+                {"provider": "cohere"},
+            )
+        return CohereEmbeddingProvider(
+            api_key=key,
+            model=config.memory_embedding_model,
+            version=config.memory_embedding_version,
+            dimension=config.memory_embedding_dimension,
+            base_url=config.memory_embedding_cohere_base_url,
+            timeout_seconds=config.memory_embedding_timeout_seconds,
+            max_retries=config.memory_embedding_max_retries,
+            cost_per_1k_tokens=config.memory_embedding_cost_per_1k_tokens,
+        )
+    if config.memory_embedding_provider == "ollama":
+        return OllamaEmbeddingProvider(
+            model=config.memory_embedding_model,
+            version=config.memory_embedding_version,
+            dimension=config.memory_embedding_dimension,
+            base_url=config.memory_embedding_ollama_base_url,
+            timeout_seconds=config.memory_embedding_timeout_seconds,
+            max_retries=config.memory_embedding_max_retries,
+        )
     return MockEmbeddingProvider(
         model=config.memory_embedding_model,
         version=config.memory_embedding_version,
@@ -324,6 +559,7 @@ async def embed_texts(
     texts: list[str],
     *,
     batch_size: int = 32,
+    input_type: str = "document",
 ) -> EmbeddingBatchResult:
     """Embed *texts* in bounded batches, preserving input order.
 
@@ -335,7 +571,7 @@ async def embed_texts(
     result = EmbeddingBatchResult()
     for start in range(0, len(texts), batch_size):
         batch = texts[start : start + batch_size]
-        response = await provider.embed(batch)
+        response = await provider.embed(batch, input_type=input_type)
         if len(response.vectors) != len(batch):
             raise EmbeddingError(
                 "The embedding provider returned a mismatched batch.",

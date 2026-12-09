@@ -10,7 +10,9 @@ Phase 12 adds two related pieces of infrastructure:
 
 Both reuse the existing PostgreSQL/SQLite database, storage abstraction, model
 provider, audit log and agent context assembly. There is no external vector
-database and no background worker.
+database; retrieval stays SQL-scoped. Ingestion runs as a database-backed job
+queue by default in the deployed stack, with an inline mode for tests and
+single-process setups.
 
 ## Memory categories and policy
 
@@ -56,26 +58,44 @@ Every read regenerates policy warnings (`pending review`, `written by a model`,
 
 ## Ingestion pipeline
 
-`POST /documents/{id}/ingest` runs synchronously and is explicitly triggered.
-A repeated request is idempotent while the source bytes, parser, chunker and
-embedding identity are unchanged; `force=true` starts another attempt.
+`POST /documents/{id}/ingest` is explicitly triggered. In the deployed stack
+(`memory_ingestion_mode=queue`) it records a `PENDING` job and answers `202`;
+the worker started by the application lifespan claims it, runs extraction and
+embedding, and commits the result. `inline` mode runs the same job code inside
+the request and is what the test suite uses, so both paths share one
+implementation of correctness. A repeated request is idempotent while the
+source bytes, parser, chunker and embedding identity are unchanged;
+`force=true` starts another attempt.
+
+The job table is the queue, so no Redis or broker is required:
+
+- a worker claims with `FOR UPDATE SKIP LOCKED` on PostgreSQL (plain claim on
+  SQLite) and commits the claim before doing slow work;
+- the row carries a lease; if the worker dies, an expired lease is claimable
+  again, and a boot sweep requeues `PROCESSING` rows that never wrote a lease;
+- retry delay lives on `next_attempt_at` with exponential backoff and a capped
+  maximum; after `memory_job_max_attempts` the status is `FAILED` with
+  `RETRY_EXHAUSTED` rather than retrying forever;
+- every attempt increments `attempts` and records `last_error`, so an operator
+  sees why a document is waiting instead of an infinite spinner.
 
 States are the real outcomes, not optimistic placeholders:
 
 - `READY` — sections, chunks and current embeddings all exist.
 - `PARTIAL` — chunks were written but some embeddings failed; lexical retrieval
   still works.
-- `UNSUPPORTED` — the format cannot be parsed here (images without OCR,
-  archives without expansion).
-- `FAILED` — parse or storage failure, with `failure_code` and `last_error`.
-- `PENDING` / `PROCESSING` — reserved for a future worker; the synchronous path
-  moves through them inside one request.
+- `UNSUPPORTED` — the format cannot be parsed here (for example, OCR is
+  disabled or the engine is absent and the file has no text layer).
+- `FAILED` — parse or storage failure, with `failure_code` and `last_error`;
+  `RETRY_EXHAUSTED` is the terminal failure after the attempt budget.
+- `PENDING` / `PROCESSING` — a queued job in the worker's hands, or waiting for
+  its next attempt (`next_attempt_at`).
 
 Supported extraction:
 
 | Format | Reader | Provenance |
 | --- | --- | --- |
-| PDF | `pypdf` | page ranges |
+| PDF | `pypdf`; `pypdfium2` + Tesseract for scanned pages | page ranges |
 | DOCX | ZIP + XML | paragraphs, heading styles |
 | PPTX | ZIP + XML | slide numbers |
 | XLSX | ZIP + XML | sheet names |
@@ -83,27 +103,49 @@ Supported extraction:
 | Markdown | standard library | headings, sections |
 | TXT | standard library | text sections |
 | Source code (`.py`, `.js`, `.ts`, `.java`, `.sql`, …) | standard library | text sections |
-| PNG/JPG/JPEG | none | **UNSUPPORTED** — no OCR engine is installed |
-| ZIP and other files | none | **UNSUPPORTED** — not expanded |
+| PNG/JPG/JPEG | Pillow + Tesseract (`memory_ocr_enabled`) | OCR text, no invented page |
+| ZIP (`.zip`) | `zipfile` | member path in `source_path` |
+| Unknown binary | none | `UNSUPPORTED` with a specific reason |
 
-Archive reads are bounded before decompression (part count and 64 MB expanded
-size) as a zip-bomb guard. Upload-time validation remains the outer boundary.
+OCR degrades honestly. When `pytesseract` or the `tesseract` binary is missing,
+`ocr_image` returns no text and a reason; the pipeline never reports recognised
+text it did not get. Recognition is bounded by a pixel ceiling, a page ceiling
+and a per-page timeout. Tesseract is installed in the API image and in CI; the
+real-OCR tests skip with an explicit reason on a machine without it.
+
+Archives are expanded in memory with member-count and expanded-size caps
+before decompression (the zip-bomb guard). Nested archives are **not**
+expanded: they are skipped with a stored warning. Unsupported members are
+skipped with a warning too, so a partial archive is never presented as
+complete. Each member's path is stored as `DocumentSection.source_path` and
+appears in the citation locator.
 
 Each attempt stores `DocumentVersion` (content hash), `DocumentIngestionJob`
-(attempts, status, failure, embedding identity), `DocumentSection` (heading,
-level, page range, character range) and `DocumentChunk` (ordinal, section,
-page, character span, token estimate, chunker version). Re-chunking or
-re-embedding is a new attempt with a new version; old embeddings are not mixed
-with a different identity.
+(attempts, status, failure, warnings, queue timing, embedding identity),
+`DocumentSection` (heading, level, page range, character range, archive member
+path) and `DocumentChunk` (ordinal, section, page, character span, token
+estimate, chunker version). Re-chunking or re-embedding is a new attempt with a
+new version; old embeddings are not mixed with a different identity.
 
 ## Embeddings
 
 `app/ai/embeddings.py` defines `EmbeddingIdentity(provider, model, version,
-dimension)` and a provider contract with two implementations:
+dimension)` and a provider contract. Implementations:
 
 - `mock` — deterministic hashed vectors, offline and free, used by tests and CI.
 - `openai` — an OpenAI-compatible `/embeddings` call with batching, bounded
   retries, dimension verification and optional cost tracking.
+- `cohere` — Cohere's v2 `/embed` endpoint. The v2 API is asymmetric, so
+  ingestion sends `input_type=search_document` and query embedding sends
+  `search_query`; the response is accepted as either v1's bare list or v2's
+  `embeddings.float`.
+- `ollama` — a local `/api/embed` server, no API key; useful when document text
+  must not leave the deployment.
+
+Every provider is verified against the configured dimension, and the same
+bounded retry policy applies to 429/5xx responses. Tests inject an
+`httpx.MockTransport`, so payload shape, asymmetry and retry behaviour are
+asserted without a network call or credential.
 
 Every stored vector carries the identity that produced it. Retrieval loads only
 vectors matching the configured identity and reports other spaces separately in
@@ -126,10 +168,14 @@ Retrieval is SQL first:
 5. Deduplicate identical text, keeping the higher score.
 6. Apply the token budget to the assembled context.
 
-The default weight is a documented starting point, not a tuned result. No
-reranker is enabled because no measurement in this repository justifies one.
-If embeddings are unavailable, retrieval degrades to lexical with a warning
-instead of failing the request.
+The default weight was checked by the evaluation harness below. On the
+authored fixture set, every weight from 0.0 through 0.75 produced identical
+ranking metrics (recall@5, MRR and nDCG@5 all 1.0); semantic-only (1.0)
+degraded to MRR 0.9167 and nDCG@5 0.9385. The set is too small to choose a
+unique optimum inside the tied range, so 0.65 remains the default as a measured
+tie rather than a claimed best value. No reranker is enabled because no
+measurement in this repository justifies one. If embeddings are unavailable,
+retrieval degrades to lexical with a warning instead of failing the request.
 
 `GET /retrieval/index-status` reports documents, chunks, current/stale vectors,
 other vector spaces and ingestion counts for the workspace.
@@ -195,26 +241,68 @@ The agent workspace's context panel shows:
   policy warnings.
 
 The assignment resources section adds an explicit **Index for retrieval**
-action per document and shows the real ingestion status and chunk counts.
+action per document. In queue mode the client polls the recorded job until a
+terminal state, shows that indexing continues in the background, and surfaces
+non-fatal warnings (OCR used, archive member skipped) and the terminal failure
+reason instead of claiming success early.
 
 ## Evaluation and known limits
 
-Tests exercise the real pipeline through the API: upload → ingest → chunk →
-embed → retrieve → answer → verify citation → delete. Every claimed ingestion
-format is exercised end to end (PDF, DOCX, PPTX, XLSX, CSV, Markdown, TXT and
-source code), and the suite includes a deterministic two-document ranking
-fixture, current-version-only retrieval, agent-guidance filtering, citation
-resolution, abstention, injection wrapping and deletion propagation. No
-retrieval-accuracy, citation-accuracy or answer-quality number is claimed,
-because no labelled evaluation set exists in this repository yet; the ranking
-fixture is a behavioural check, not an accuracy measurement.
+`app/modules/memory/evaluation.py` is a measured harness, not a screenshot. It
+loads hand-authored cases from `apps/api/evaluation/memory_eval_cases.json`,
+runs the real `search` and `answer_question` paths, and computes:
+
+- **recall@k** — relevant chunks retrieved in the top *k*, divided by
+  `min(relevant passages, k)`;
+- **MRR** — reciprocal rank of the first relevant chunk;
+- **nDCG@k** — binary-gain ranking quality;
+- **answer accuracy** — the expected answer phrase appears in the produced
+  answer;
+- **grounded rate** — the answer is grounded and cites supplied evidence;
+- **citation precision** — each citation points at a chunk containing the
+  answer phrase;
+- **abstention accuracy** — the abstention decision matches the case, and a
+  correct abstention carries zero citations. The fixture probe is an
+  empty-evidence query; the separate API test covers abstaining on a non-empty
+  corpus with no indexed material.
+
+Measured on the authored set (three short documents, six answerable questions,
+one abstention probe, `k=5`, mock provider and mock embeddings):
+
+| Metric | Value |
+| --- | --- |
+| recall@5 | 1.0 |
+| MRR | 1.0 |
+| nDCG@5 | 1.0 |
+| answer accuracy | 1.0 |
+| grounded rate | 1.0 |
+| citation precision | 1.0 |
+| abstention accuracy | 1.0 |
+
+These numbers are real for this fixture set and **do not generalise**. The
+corpus is tiny, the questions were written by the same authors as the
+retrieval code, and the mock provider answers extractively from the top chunk.
+They are useful as a regression floor and as a way to compare hybrid weights
+on identical inputs; they are not a benchmark of a hosted model, of unseen
+student material, or of multilingual retrieval.
+
+The rest of the suite exercises the real pipeline through the API: upload →
+ingest (inline and queued) → chunk → embed → retrieve → answer → verify
+citation → delete. Every claimed ingestion format is exercised end to end
+(PDF, DOCX, PPTX, XLSX, CSV, Markdown, TXT and source code), plus ZIP
+expansion with member provenance, OCR engine-absent behaviour, real OCR where
+Tesseract exists, queue claim/retry/lease recovery, current-version-only
+retrieval, agent-guidance filtering, citation resolution, injection wrapping and
+deletion propagation.
 
 Known limits, stated rather than hidden:
 
-- Images are not OCR'd; archives are not expanded.
-- Ingestion is synchronous; there is no queue or retry worker.
-- Hybrid weights are defaults pending measurement.
-- Only the deterministic mock embedder and the OpenAI-compatible adapter are
-  implemented and tested; other providers need an adapter.
+- OCR language data defaults to English; other scripts need the corresponding
+  `tesseract-ocr-<lang>` package in the image.
+- Nested archives are skipped, not recursively expanded.
+- Queue throughput is one loop per API process; there is no separate worker
+  deployment or dead-letter UI, only the job row and its terminal state.
+- The evaluation fixtures are authored and small; they do not measure a hosted
+  model's language quality or out-of-domain behaviour.
 - Postgres is the deployment dialect; migration parity is exercised by the
   automated Alembic tests on SQLite.

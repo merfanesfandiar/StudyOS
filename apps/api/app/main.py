@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -45,7 +46,44 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     get_storage()
     settings.validate_for_startup()
     await _run_recovery_sweep()
-    yield
+    worker_stop: asyncio.Event | None = None
+    worker_task: asyncio.Task[None] | None = None
+    if settings.memory_ingestion_mode == "queue" and settings.memory_worker_enabled:
+        worker_stop, worker_task = await _start_ingestion_worker()
+    try:
+        yield
+    finally:
+        if worker_stop is not None and worker_task is not None:
+            worker_stop.set()
+            try:
+                await asyncio.wait_for(worker_task, timeout=10)
+            except TimeoutError:
+                worker_task.cancel()
+            except asyncio.CancelledError:  # pragma: no cover - shutdown race
+                pass
+
+
+async def _start_ingestion_worker() -> tuple[asyncio.Event, asyncio.Task[None]]:
+    """Start the queue loop after reclaiming jobs a dead process left behind.
+
+    Recovery runs before the loop so a ``PROCESSING`` row from an older
+    deployment is requeued instead of waiting for a lease that was never
+    written. Both steps are best effort: a database that is not ready must not
+    stop the API from serving.
+    """
+    from app.db.session import SessionFactory
+    from app.modules.memory.worker import recover_interrupted_jobs, run_worker_loop
+
+    try:
+        async with SessionFactory() as db:
+            recovered = await recover_interrupted_jobs(db)
+            if recovered:
+                logger.info("ingestion_recovery_sweep recovered=%s", recovered)
+    except Exception:  # pragma: no cover - defensive boot path
+        logger.exception("ingestion_recovery_sweep failed; the API will still start")
+    stop = asyncio.Event()
+    task = asyncio.create_task(run_worker_loop(stop), name="ingestion-worker")
+    return stop, task
 
 
 async def _run_recovery_sweep() -> None:

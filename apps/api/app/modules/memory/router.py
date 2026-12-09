@@ -11,11 +11,12 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.embeddings import embedding_identity
+from app.core.config import get_settings
 from app.core.dependencies import (
     get_current_user,
     get_current_workspace,
@@ -38,7 +39,7 @@ from app.models.enums import MemoryCategory, MemoryScope
 from app.modules.assignments.service import load_owned_assignment
 from app.modules.memory import service
 from app.modules.memory.citations import citation_payload
-from app.modules.memory.ingestion import ingest_document
+from app.modules.memory.ingestion import enqueue_ingestion, ingest_document
 from app.modules.memory.rag import answer_question
 from app.modules.memory.retrieval import (
     RetrievalFilters,
@@ -95,6 +96,7 @@ def _ingestion(job: DocumentIngestionJob) -> IngestionResponse:
         attempts=job.attempts,
         failure_code=job.failure_code,
         last_error=job.last_error,
+        warning=job.warning,
         section_count=job.section_count,
         chunk_count=job.chunk_count,
         embedded_count=job.embedded_count,
@@ -104,6 +106,7 @@ def _ingestion(job: DocumentIngestionJob) -> IngestionResponse:
         embedding_dimension=job.embedding_dimension,
         started_at=job.started_at,
         finished_at=job.finished_at,
+        next_attempt_at=job.next_attempt_at,
         created_at=job.created_at,
     )
 
@@ -316,17 +319,32 @@ async def ingest(
     document_id: UUID,
     user: CurrentUser,
     db: Db,
+    response: Response,
     body: IngestRequest | None = None,
 ) -> IngestionResponse:
     document = await get_owned_document(document_id, user, db)
     assignment = await load_owned_assignment(document.assignment_id, user.id, db)
-    job = await ingest_document(
-        db,
-        document=document,
-        assignment=assignment,
-        user=user,
-        force=bool(body.force) if body else False,
-    )
+    settings = get_settings()
+    if settings.memory_ingestion_mode == "queue":
+        job = await enqueue_ingestion(
+            db,
+            document=document,
+            assignment=assignment,
+            user=user,
+            force=bool(body.force) if body else False,
+        )
+        # 202 means "accepted, not finished". The job status says whether a
+        # worker still has to run; a reusable finished job is returned as 200.
+        if job.status in {"PENDING", "PROCESSING"}:
+            response.status_code = 202
+    else:
+        job = await ingest_document(
+            db,
+            document=document,
+            assignment=assignment,
+            user=user,
+            force=bool(body.force) if body else False,
+        )
     return _ingestion(job)
 
 
@@ -372,7 +390,12 @@ async def list_chunks(
     )
     rows = (
         await db.execute(
-            select(DocumentChunk, DocumentSection.ordinal, DocumentSection.heading)
+            select(
+                DocumentChunk,
+                DocumentSection.ordinal,
+                DocumentSection.heading,
+                DocumentSection.source_path,
+            )
             .outerjoin(DocumentSection, DocumentSection.id == DocumentChunk.section_id)
             .where(DocumentChunk.document_id == document.id)
             .order_by(DocumentChunk.ordinal)
@@ -400,6 +423,7 @@ async def list_chunks(
                 ordinal=chunk.ordinal,
                 section_ordinal=section_ordinal,
                 heading=heading,
+                source_path=source_path,
                 page=chunk.page,
                 char_start=chunk.char_start,
                 char_end=chunk.char_end,
@@ -408,7 +432,7 @@ async def list_chunks(
                 content=chunk.content,
                 embedded=chunk.id in embedded_ids,
             )
-            for chunk, section_ordinal, heading in rows
+            for chunk, section_ordinal, heading, source_path in rows
         ],
         total=total or 0,
     )
@@ -585,6 +609,7 @@ async def citation_detail(
         document_version=chunk.document_version,
         page=chunk.page,
         heading=chunk.heading,
+        source_path=chunk.source_path,
         ordinal=chunk.ordinal,
         locator=chunk.locator(),
         content=chunk.content,
